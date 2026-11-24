@@ -111,9 +111,9 @@
  * as the RESTORE_PD block above: the kernel matches by integer, so this
  * is enough to drive a kernel that has the support; a too-old kernel
  * returns -EOPNOTSUPP for the unknown method. The COMP_CHANNEL / EVENT_FD
- * attrs are intentionally omitted -- v0 rejects CC-bound CQs at dump time
- * (see dump_uverbsfile_cc_precheck) and lets the kernel default the async
- * file, so core never emits them.
+ * attrs are intentionally omitted -- v0 rejects completion channels at
+ * dump time (see rdma_refuse_unrestorable_uobjs) and lets the kernel
+ * default the async file, so core never emits them.
  */
 #ifndef UVERBS_METHOD_RESTORE_CQ
 #define UVERBS_METHOD_RESTORE_CQ 2

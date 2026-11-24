@@ -271,87 +271,105 @@ struct collect_image_info uverbsasyncevfd_cinfo = {
 };
 
 /*
- * Dump-time comp_channel pre-check. v0 RDMA-class plugins do not
- * support comp_channel (completion channel) save/restore: the kernel
- * UVERBS_METHOD_RESTORE_CQ declares COMP_CHANNEL UA_OPTIONAL but
- * hard-rejects with -EOPNOTSUPP if a caller actually supplies one
- * (drivers/infiniband/core/uverbs_std_types_restore.c), and
- * RESTORE_COMP_CHANNEL itself is future kernel work. A source CQ bound
- * to a comp_channel would otherwise dump cleanly and only surface as a
- * failure mid-restore, after the image has been moved off-host. Bail at
- * dump time so the operator sees a crisp diagnostic next to the dumpee.
- *
- * Fires UVERBS_METHOD_INFO_HANDLES on UVERBS_OBJECT_DEVICE asking for
- * UVERBS_OBJECT_COMP_CHANNEL handles. Best-effort: any ioctl failure
- * (older kernel, missing INFO_HANDLES support, transient EBUSY, ...)
- * downgrades to a warn-and-continue rather than a hard fail -- the
- * kernel RESTORE_CQ gate is the real backstop. The INFO_HANDLES handler
- * needs a non-empty HANDLES_LIST out buffer, so we pass a tiny one even
- * though only TOTAL_HANDLES is inspected.
- *
- * @lfd is the parasite-drained cdev fd (shares the dumpee's ucontext
- * IDR); @driver_id is validated by the ioctl dispatcher against the
- * per-ucontext rdma_driver_id, so it must be the kernel driver id from
- * CLAIM arbitration. Returns 0 if clear (or on a best-effort skip), -1
- * if the context has live comp_channel uobjects.
+ * Object types a context can hold that restore cannot reproduce. A
+ * context holding any of them would dump cleanly and only fail mid-
+ * restore, after the image has left the host, or worse, restore with
+ * the objects silently missing.
  */
-#define RDMA_CC_PRECHECK_HANDLES_BUF 16
-static int dump_uverbsfile_cc_precheck(int lfd, uint32_t driver_id, const char *ibdev, uint32_t ctxn)
+static const struct {
+	uint16_t object_id;
+	const char *name;
+	const char *reason;
+} rdma_unrestorable_objs[] = {
+	{ UVERBS_OBJECT_COMP_CHANNEL, "completion channel",
+	  "completion channels are not restored yet; RESTORE_CQ rejects a channel-bound CQ" },
+	{ UVERBS_OBJECT_SRQ, "SRQ", "there is no RESTORE_SRQ, and a QP on an SRQ cannot be restored either" },
+	{ UVERBS_OBJECT_WQ, "WQ", "there is no RESTORE_WQ" },
+	{ UVERBS_OBJECT_RWQ_IND_TBL, "RWQ indirection table", "it only exists with WQs, which are not restored" },
+};
+
+/*
+ * Count the context's live uobjects of @object_id with
+ * UVERBS_METHOD_INFO_HANDLES on @fd, a dup of the dumpee's cdev that
+ * shares its ucontext. The kernel stops counting at the size of the
+ * handle list, so *@total saturates at RDMA_INFO_HANDLES_BUF; only zero
+ * versus non-zero matters here. A device without the object type
+ * (-ENOENT) holds none. @driver_id must be the context's kernel driver
+ * id, which the ioctl dispatcher checks.
+ */
+#define RDMA_INFO_HANDLES_BUF 16
+static int rdma_count_uobjs(int fd, uint32_t driver_id, uint16_t object_id, uint32_t *total)
 {
 	struct {
 		struct ib_uverbs_ioctl_hdr hdr;
 		struct ib_uverbs_attr attrs[3];
 	} cmd = {};
-	uint32_t total = 0;
-	uint32_t handles[RDMA_CC_PRECHECK_HANDLES_BUF];
+	uint32_t handles[RDMA_INFO_HANDLES_BUF];
 
+	*total = 0;
 	cmd.hdr.object_id = UVERBS_OBJECT_DEVICE;
 	cmd.hdr.method_id = UVERBS_METHOD_INFO_HANDLES;
 	cmd.hdr.driver_id = driver_id;
 
-	/*
-	 * INFO_OBJECT_ID is a UVERBS_ATTR_CONST_IN (sizeof(u64) min/max);
-	 * the parser takes the inline-attr path (len <= 8) and reads the
-	 * value -- UVERBS_OBJECT_COMP_CHANNEL from enum
-	 * uverbs_default_objects -- verbatim from attr.data.
-	 */
+	/* CONST_IN of at most 8 bytes: the value travels inline in data. */
 	cmd.attrs[0].attr_id = UVERBS_ATTR_INFO_OBJECT_ID;
 	cmd.attrs[0].len = sizeof(uint64_t);
 	cmd.attrs[0].flags = UVERBS_ATTR_F_MANDATORY;
-	cmd.attrs[0].data = UVERBS_OBJECT_COMP_CHANNEL;
+	cmd.attrs[0].data = object_id;
 
 	cmd.attrs[1].attr_id = UVERBS_ATTR_INFO_TOTAL_HANDLES;
-	cmd.attrs[1].len = sizeof(total);
-	cmd.attrs[1].flags = 0;
-	cmd.attrs[1].data = (uintptr_t)&total;
+	cmd.attrs[1].len = sizeof(*total);
+	cmd.attrs[1].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[1].data = (uintptr_t)total;
 
+	/* The handler rejects an absent or empty list. */
 	cmd.attrs[2].attr_id = UVERBS_ATTR_INFO_HANDLES_LIST;
 	cmd.attrs[2].len = sizeof(handles);
-	cmd.attrs[2].flags = 0;
+	cmd.attrs[2].flags = UVERBS_ATTR_F_MANDATORY;
 	cmd.attrs[2].data = (uintptr_t)handles;
 
 	cmd.hdr.num_attrs = 3;
 	cmd.hdr.length = sizeof(cmd.hdr) + 3 * sizeof(cmd.attrs[0]);
 
-	if (ioctl(lfd, RDMA_VERBS_IOCTL, &cmd) < 0) {
-		pr_warn("dump_uverbsfile: INFO_HANDLES(COMP_CHANNEL) on ibdev=%s ctxn=%u failed: %m. Skipping "
-			"comp_channel pre-check; a CC-bound CQ (if any) would surface as -EOPNOTSUPP at restore.\n",
-			ibdev, ctxn);
-		return 0;
+	if (ioctl(fd, RDMA_VERBS_IOCTL, &cmd) < 0) {
+		if (errno == ENOENT)
+			return 0;
+		return -errno;
 	}
-
-	if (total > 0) {
-		pr_err("dump_uverbsfile: ibdev=%s ctxn=%u has %u live UVERBS_OBJECT_COMP_CHANNEL uobject(s); v0 "
-		       "RDMA-class plugins do not support comp_channel save/restore. The dump would record per-CQ "
-		       "state without the CC binding, and UVERBS_METHOD_RESTORE_CQ on the destination rejects any "
-		       "CC-attached CQ with -EOPNOTSUPP. Aborting now to surface the limitation explicitly.\n",
-		       ibdev, ctxn, total);
-		return -1;
-	}
-
-	pr_debug("dump_uverbsfile: comp_channel pre-check ok for ibdev=%s ctxn=%u (no live comp_channel uobjects)\n",
-		 ibdev, ctxn);
 	return 0;
+}
+
+/*
+ * Refuse a context holding any rdma_unrestorable_objs type. Runs in the
+ * early capture pass, before any VF is suspended, so a refusal leaves
+ * the dumpee untouched. A failed count fails the dump too: this check
+ * is what keeps an unrestorable state from getting past SAVE.
+ */
+static int rdma_refuse_unrestorable_uobjs(int fd, uint32_t driver_id, pid_t pid, const char *ibdev, uint32_t ctxn)
+{
+	size_t i;
+	int ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(rdma_unrestorable_objs); i++) {
+		uint32_t total;
+		int rc;
+
+		rc = rdma_count_uobjs(fd, driver_id, rdma_unrestorable_objs[i].object_id, &total);
+		if (rc) {
+			pr_err("rdma capture: pid=%d ibdev=%s ctxn=%u: INFO_HANDLES(%s) failed: %s; cannot tell "
+			       "whether the context holds objects restore cannot reproduce\n",
+			       pid, ibdev, ctxn, rdma_unrestorable_objs[i].name, strerror(-rc));
+			return -1;
+		}
+		if (total) {
+			pr_err("rdma capture: pid=%d ibdev=%s ctxn=%u holds %s%u live %s object(s); refusing to "
+			       "dump: %s\n",
+			       pid, ibdev, ctxn, total >= RDMA_INFO_HANDLES_BUF ? "at least " : "", total,
+			       rdma_unrestorable_objs[i].name, rdma_unrestorable_objs[i].reason);
+			ret = -1;
+		}
+	}
+	return ret;
 }
 
 #ifndef __NR_pidfd_open
@@ -501,6 +519,11 @@ static int rdma_capture_pid_uverbs(pid_t pid)
 			goto out;
 		}
 
+		if (rdma_refuse_unrestorable_uobjs(uctx_fd, driver_id, pid, ibdev, uve.has_ctxn ? uve.ctxn : 0)) {
+			close(uctx_fd);
+			goto out;
+		}
+
 		/* uvfe_id deferred: dump_uverbsfile() back-fills it. */
 		if (rdma_note_dumped_ufile(0, uve.has_ctxn, uve.ctxn, criu_driver, driver_id, pid, ibdev,
 					   uctx_fd, fd_no))
@@ -641,17 +664,6 @@ static int dump_uverbsfile(int lfd, u32 id, const struct fd_parms *p)
 	if (uve.has_ctxn)
 		pr_info(" ctxn %u", uve.ctxn);
 	pr_info("\n");
-
-	/*
-	 * v0 does not model comp_channel save/restore. Reject up front (on
-	 * the drained cdev fd, which shares the ucontext IDR) rather than
-	 * dumping a CQ whose CC binding the destination RESTORE_CQ would
-	 * reject with -EOPNOTSUPP mid-restore.
-	 */
-	if (dump_uverbsfile_cc_precheck(lfd, uve.driver_id, ibdev, uve.ctxn)) {
-		ret = -1;
-		goto out;
-	}
 
 	/*
 	 * Let the claiming plugin capture any per-ucontext driver-private
