@@ -53,4 +53,10 @@ message uverbs_file_entry {
 message uverbs_async_ev_file_entry {
 	required uint32		id		= 1;
 	optional uint32		ctxn		= 2;
+	/*
+	 * Source ibdev of the owning context. ctxn is unique per ibdev
+	 * only, so (ib_dev, ctxn) names the uverbs_file_entry this event
+	 * file belongs to.
+	 */
+	optional string		ib_dev		= 3;
 };

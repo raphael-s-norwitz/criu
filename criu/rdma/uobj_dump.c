@@ -137,18 +137,18 @@ static void rdma_drop_dumped_ufiles(void)
 	}
 }
 
-int rdma_bind_dumped_ufile_id(pid_t pid, bool has_ctxn, uint32_t ctxn, uint32_t uvfe_id,
+int rdma_bind_dumped_ufile_id(pid_t pid, const char *ibdev, bool has_ctxn, uint32_t ctxn, uint32_t uvfe_id,
 			      int *holder_fd_no_out)
 {
 	struct rdma_dumped_ufile *uf;
 
 	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
-		if (uf->pid != pid || uf->has_ctxn != has_ctxn)
+		if (uf->pid != pid || uf->has_ctxn != has_ctxn || strcmp(uf->ibdev, ibdev))
 			continue;
 		if (has_ctxn && uf->ctxn != ctxn)
 			continue;
 		/*
-		 * First fd to a shared ctxn wins: a process can hold several
+		 * First fd to a shared context wins: a process can hold several
 		 * fds (dup / fork-shared table) to one ucontext, but the
 		 * uobjects restore under a single ufile.
 		 */
@@ -161,9 +161,9 @@ int rdma_bind_dumped_ufile_id(pid_t pid, bool has_ctxn, uint32_t ctxn, uint32_t 
 		return 0;
 	}
 
-	pr_err("uobj DAG: no captured uverbs context for pid=%d ctxn=%u to bind image id %#x "
+	pr_err("uobj DAG: no captured uverbs context for pid=%d ibdev=%s ctxn=%u to bind image id %#x "
 	       "(early capture missed it?)\n",
-	       pid, has_ctxn ? ctxn : 0, uvfe_id);
+	       pid, ibdev, has_ctxn ? ctxn : 0, uvfe_id);
 	return -1;
 }
 

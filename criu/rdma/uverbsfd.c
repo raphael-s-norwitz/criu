@@ -32,19 +32,21 @@
 #undef LOG_PREFIX
 #define LOG_PREFIX "rdma: "
 
-/* FIXME: Probably not a real max */
-#define MAX_PROCESS_CONTEXTS 4096
-
-/* FIXME: Probably replace with linked list or hasmap/xarray. */
-static u32 ctxn_uverbsfd_id_map[MAX_PROCESS_CONTEXTS];
+struct uverbsfd_file_info {
+	UverbsFileEntry *uvfe;
+	struct file_desc d;
+	/* Set once uverbsfd_open() has the context open and replayed. */
+	bool opened;
+};
 
 /*
  * Every uverbs context collected from the image, in collection order.
  * file_desc lookups are by id and there is no iterator, but the late
- * dma-buf MR bind pass needs to visit them all.
+ * dma-buf MR bind pass and the event-file parent lookup need to visit
+ * them all.
  */
 struct uverbs_collected_ufile {
-	UverbsFileEntry *uvfe;
+	struct uverbsfd_file_info *ui;
 	struct list_head link;
 };
 static LIST_HEAD(uverbs_collected_ufiles);
@@ -54,11 +56,55 @@ bool is_async_eventfd(char *link)
 	return is_anon_link_type(link, "[infinibandevent]");
 }
 
+/*
+ * Name the ibdev of the context an event file belongs to. The event
+ * file's fdinfo carries ctxn only, and ctxn is unique per ibdev only,
+ * so resolve it among the contexts the early capture pass recorded:
+ * prefer a unique ibdev across the whole dump, else a unique one among
+ * @pid's contexts. Refuse when neither pins it down rather than bind
+ * the event file to the wrong device's context at restore.
+ */
+static const char *rdma_event_file_ibdev(pid_t pid, uint32_t ctxn)
+{
+	const char *any = NULL, *own = NULL;
+	bool any_amb = false, own_amb = false;
+	struct rdma_dumped_ufile *uf;
+
+	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
+		if (!uf->has_ctxn || uf->ctxn != ctxn)
+			continue;
+		if (any && strcmp(any, uf->ibdev))
+			any_amb = true;
+		if (!any)
+			any = uf->ibdev;
+		if (uf->pid != pid)
+			continue;
+		if (own && strcmp(own, uf->ibdev))
+			own_amb = true;
+		if (!own)
+			own = uf->ibdev;
+	}
+
+	if (!any) {
+		pr_err("infinibandevent pid=%d ctxn=%u: no captured uverbs context with that ctxn\n", pid, ctxn);
+		return NULL;
+	}
+	if (!any_amb)
+		return any;
+	if (own && !own_amb)
+		return own;
+	pr_err("infinibandevent pid=%d ctxn=%u: contexts on several ibdevs share this ctxn and the event file's "
+	       "fdinfo does not name its device; refusing to guess\n",
+	       pid, ctxn);
+	return NULL;
+}
+
 static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 {
 	UverbsAsyncEvFileEntry uvae = UVERBS_ASYNC_EV_FILE_ENTRY__INIT;
 	FileEntry fe = FILE_ENTRY__INIT;
 	struct cr_img *img;
+	const char *ibdev;
 
 	uvae.id = id;
 
@@ -69,10 +115,16 @@ static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 	if (parse_fdinfo_pid(p->pid, p->fd, FD_TYPES__UVERBSASYNCFD, &uvae))
 		return -1;
 
-	pr_info("Dumping infinibandevent anon_inode %d with id %#x", lfd, id);
-	if (uvae.has_ctxn)
-		pr_info(" ctxn %u", uvae.ctxn);
-	pr_info("\n");
+	if (!uvae.has_ctxn) {
+		pr_err("infinibandevent pid=%d fd=%d: fdinfo has no ctxn\n", p->pid, p->fd);
+		return -1;
+	}
+	ibdev = rdma_event_file_ibdev(p->pid, uvae.ctxn);
+	if (!ibdev)
+		return -1;
+	uvae.ib_dev = (char *)ibdev;
+
+	pr_info("Dumping infinibandevent anon_inode %d with id %#x ibdev=%s ctxn %u\n", lfd, id, ibdev, uvae.ctxn);
 
 	fe.type = FD_TYPES__UVERBSASYNCFD;
 	fe.id = uvae.id;
@@ -92,15 +144,19 @@ struct uverbsasyncevfd_file_info {
 	struct file_desc d;
 };
 
-/*
- * Forward-declared here so uverbsasyncevfd_open() can container_of() back to
- * the parent uverbs cdev's file_info to fish out its driver_id. The struct's
- * full definition lives further down with the other uverbsfd plumbing.
- */
-struct uverbsfd_file_info {
-	UverbsFileEntry *uvfe;
-	struct file_desc d;
-};
+/* The collected context an event file belongs to, by (ibdev, ctxn). */
+static struct uverbsfd_file_info *uverbs_collected_ufile_by_ctx(const char *ibdev, uint32_t ctxn)
+{
+	struct uverbs_collected_ufile *cu;
+
+	list_for_each_entry(cu, &uverbs_collected_ufiles, link) {
+		UverbsFileEntry *uvfe = cu->ui->uvfe;
+
+		if (uvfe->has_ctxn && uvfe->ctxn == ctxn && uvfe->ib_dev && !strcmp(uvfe->ib_dev, ibdev))
+			return cu->ui;
+	}
+	return NULL;
+}
 
 static int
 ib_uverbs_alloc_async_event_fd_ioctl(int cmd_fd, uint32_t driver_id,
@@ -137,56 +193,53 @@ static int uverbsasyncevfd_open(struct file_desc *d, int *new_fd)
 {
 	struct uverbsasyncevfd_file_info *ui;
 	struct uverbsfd_file_info *cmd_ui;
-	struct file_desc *cmd_fd_desc;
 	int async_fd = -1, cmd_fd, ret;
 	uint32_t driver_id;
-	u32 cmd_fd_id;
 
 	ui = container_of(d, struct uverbsasyncevfd_file_info, d);
 
-	cmd_fd_id = ctxn_uverbsfd_id_map[ui->uvaefe->ctxn];
-	if (!cmd_fd_id) {
-		pr_info("No chr device set for async fd id %#x ctxn %u, retrying\n",
-			ui->uvaefe->id,
-			ui->uvaefe->has_ctxn ? ui->uvaefe->ctxn : 0);
-		return 1;
+	if (!ui->uvaefe->has_ctxn || !ui->uvaefe->ib_dev) {
+		pr_err("async ev fd id %#x: image entry lacks ctxn or ib_dev; re-dump with current criu\n",
+		       ui->uvaefe->id);
+		return -1;
 	}
 
-	cmd_fd_desc = find_file_desc_raw(FD_TYPES__UVERBSFD, cmd_fd_id);
-	if (!cmd_fd_desc) {
-		pr_info("No cmd_fd found for async ev fd id %#x ctxn %u\n",
-			ui->uvaefe->id,
-			ui->uvaefe->has_ctxn ? ui->uvaefe->ctxn : 0);
+	cmd_ui = uverbs_collected_ufile_by_ctx(ui->uvaefe->ib_dev, ui->uvaefe->ctxn);
+	if (!cmd_ui) {
+		pr_err("async ev fd id %#x: no uverbs context ibdev=%s ctxn %u in the image\n", ui->uvaefe->id,
+		       ui->uvaefe->ib_dev, ui->uvaefe->ctxn);
 		return -1;
+	}
+	if (!cmd_ui->opened) {
+		pr_info("async ev fd id %#x: context ibdev=%s ctxn %u not open yet, retrying\n", ui->uvaefe->id,
+			ui->uvaefe->ib_dev, ui->uvaefe->ctxn);
+		return 1;
 	}
 
 	/*
 	 * driver_id is owned by the parent uverbs cdev's file_info; we
-	 * intentionally do not duplicate it on the async-ev entry. The
-	 * ctxn -> cmd_fd indirection above is the canonical lookup.
+	 * intentionally do not duplicate it on the async-ev entry.
 	 */
-	cmd_ui = container_of(cmd_fd_desc, struct uverbsfd_file_info, d);
 	if (!cmd_ui->uvfe->has_driver_id) {
 		pr_err("Parent uverbsfd id %#x has no driver_id; image too "
 		       "old or produced by criu without RDMA driver detection.\n",
-		       cmd_fd_id);
+		       cmd_ui->uvfe->id);
 		return -1;
 	}
 	driver_id = cmd_ui->uvfe->driver_id;
-	cmd_fd = file_master(cmd_fd_desc)->fe->fd;
+	cmd_fd = file_master(&cmd_ui->d)->fe->fd;
 
 	ret = ib_uverbs_alloc_async_event_fd_ioctl(cmd_fd, driver_id,
 						   &async_fd);
 	if (ret) {
-		pr_info("asyncevfd alloc failed %s (%d) - cmd_fd %d driver=%u id %#x ctxn %u\n",
-			strerror(-ret), ret, cmd_fd, driver_id, ui->uvaefe->id,
-			ui->uvaefe->has_ctxn ? ui->uvaefe->ctxn : 0);
+		pr_info("asyncevfd alloc failed %s (%d) - cmd_fd %d driver=%u id %#x ibdev=%s ctxn %u\n",
+			strerror(-ret), ret, cmd_fd, driver_id, ui->uvaefe->id, ui->uvaefe->ib_dev,
+			ui->uvaefe->ctxn);
 		return -1;
 	}
 
-	pr_info("Opened uverbs async ev fd id %#x ctxn %u with cmd_fd %d driver=%u\n",
-		ui->uvaefe->id, ui->uvaefe->has_ctxn ? ui->uvaefe->ctxn : 0,
-		cmd_fd, driver_id);
+	pr_info("Opened uverbs async ev fd id %#x ibdev=%s ctxn %u with cmd_fd %d driver=%u\n", ui->uvaefe->id,
+		ui->uvaefe->ib_dev, ui->uvaefe->ctxn, cmd_fd, driver_id);
 
 	*new_fd = async_fd;
 	return 0;
@@ -350,14 +403,15 @@ static int rdma_resolve_cdev_identity(unsigned int maj, unsigned int min, char *
 	return 0;
 }
 
-/* Already captured this (pid, ctxn)? A process can hold several fds to
- * one ucontext (dup / fork-shared table); capture each ucontext once. */
-static bool rdma_ufile_already_captured(pid_t pid, bool has_ctxn, uint32_t ctxn)
+/* Already captured this (pid, ibdev, ctxn)? A process can hold several
+ * fds to one ucontext (dup / fork-shared table); capture each ucontext
+ * once. ctxn is unique per ibdev only, so the ibdev is part of the key. */
+static bool rdma_ufile_already_captured(pid_t pid, const char *ibdev, bool has_ctxn, uint32_t ctxn)
 {
 	struct rdma_dumped_ufile *uf;
 
 	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
-		if (uf->pid != pid || uf->has_ctxn != has_ctxn)
+		if (uf->pid != pid || uf->has_ctxn != has_ctxn || strcmp(uf->ibdev, ibdev))
 			continue;
 		if (!has_ctxn || uf->ctxn == ctxn)
 			return true;
@@ -419,12 +473,12 @@ static int rdma_capture_pid_uverbs(pid_t pid)
 			goto out;
 		}
 
-		if (rdma_ufile_already_captured(pid, uve.has_ctxn, uve.ctxn))
-			continue;
-
 		if (rdma_resolve_cdev_identity(major(st.st_rdev), minor(st.st_rdev), ibdev, sizeof(ibdev),
 					       &driver_id, &criu_driver))
 			goto out;
+
+		if (rdma_ufile_already_captured(pid, ibdev, uve.has_ctxn, uve.ctxn))
+			continue;
 
 		if (!kdat.has_pidfd_getfd) {
 			pr_err("rdma capture: pidfd_getfd is required to dup the dumpee's uverbs context "
@@ -625,7 +679,7 @@ static int dump_uverbsfile(int lfd, u32 id, const struct fd_parms *p)
 	 * Must precede the pb_write_one() below: it also yields the holder
 	 * fd number, which goes into the same entry.
 	 */
-	ret = rdma_bind_dumped_ufile_id(p->pid, uve.has_ctxn, uve.ctxn, uve.id, &holder_fd_no);
+	ret = rdma_bind_dumped_ufile_id(p->pid, ibdev, uve.has_ctxn, uve.ctxn, uve.id, &holder_fd_no);
 	if (ret)
 		goto out;
 	if (holder_fd_no >= 0) {
@@ -661,8 +715,6 @@ const struct fdtype_ops uverbs_dump_ops = {
 	.type = FD_TYPES__UVERBSFD,
 	.dump = dump_uverbsfile,
 };
-
-/* struct uverbsfd_file_info is forward-declared near uverbsasyncevfd_open() */
 
 /*
  * Restore-time counterpart of dump_uverbsfile()'s arbitration step.
@@ -786,7 +838,7 @@ static int uverbsfd_open(struct file_desc *d, int *new_fd)
 		return -1;
 	}
 
-	ctxn_uverbsfd_id_map[ui->uvfe->ctxn] = ui->uvfe->id;
+	ui->opened = true;
 
 	*new_fd = fd;
 	return 0;
@@ -809,7 +861,7 @@ static int collect_one_uverbsfd(void *o, ProtobufCMessage *base, struct cr_img *
 
 		if (!cu)
 			return -1;
-		cu->uvfe = ui->uvfe;
+		cu->ui = ui;
 		list_add_tail(&cu->link, &uverbs_collected_ufiles);
 	}
 
@@ -987,7 +1039,7 @@ int rdma_bind_dmabuf_mrs_late(void)
 		return 0;
 
 	list_for_each_entry(cu, &uverbs_collected_ufiles, link) {
-		UverbsFileEntry *uvfe = cu->uvfe;
+		UverbsFileEntry *uvfe = cu->ui->uvfe;
 		struct dmabuf_bind_ctx c = {};
 		int pidfd, cmd_fd;
 
@@ -1055,18 +1107,21 @@ int rdma_resume_collected_ibdevs(void)
 	int resumed = 0, failed = 0, ret;
 
 	list_for_each_entry(cu, &uverbs_collected_ufiles, link) {
-		const char *ibdev = cu->uvfe->ib_dev ?: "?";
+		UverbsFileEntry *uvfe = cu->ui->uvfe;
+		const char *ibdev = uvfe->ib_dev ?: "?";
 		bool seen = false;
 
-		if (!cu->uvfe->has_criu_driver)
+		if (!uvfe->has_criu_driver)
 			continue;
 
 		/* One ibdev, many contexts: resume it once. */
 		list_for_each_entry(prev, &uverbs_collected_ufiles, link) {
+			UverbsFileEntry *pe = prev->ui->uvfe;
+
 			if (prev == cu)
 				break;
-			if (prev->uvfe->has_criu_driver && prev->uvfe->criu_driver == cu->uvfe->criu_driver &&
-			    !strcmp(prev->uvfe->ib_dev ?: "?", ibdev)) {
+			if (pe->has_criu_driver && pe->criu_driver == uvfe->criu_driver &&
+			    !strcmp(pe->ib_dev ?: "?", ibdev)) {
 				seen = true;
 				break;
 			}
@@ -1074,12 +1129,12 @@ int rdma_resume_collected_ibdevs(void)
 		if (seen)
 			continue;
 
-		ret = rdma_dispatch_resume_ibdev(cu->uvfe);
+		ret = rdma_dispatch_resume_ibdev(uvfe);
 		if (ret == -ENOTSUP)
 			continue;
 		if (ret < 0) {
 			pr_err("rdma: resume of ibdev=%s (criu_driver=%u) failed: %d\n", ibdev,
-			       cu->uvfe->criu_driver, ret);
+			       uvfe->criu_driver, ret);
 			failed++;
 			continue;
 		}

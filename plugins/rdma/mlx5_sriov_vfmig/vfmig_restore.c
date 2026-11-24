@@ -130,8 +130,9 @@ static struct vfmig_restored_vf *vfmig_restored_vf_lookup_by_uuid(const uint8_t 
  * parsed snapshot plus the resolved destination cdev path; the cdev
  * open + ucontext replay are deferred to first use
  * (vfmig_ensure_cdev_open), fired by the OPEN_UVERBS_CDEV hook.
- * Process-global, keyed by the source ctxn; freed by
- * vfmig_restore_fini_close_all().
+ * Process-global, keyed by (source ibdev, source ctxn) -- ctxn is a
+ * per-ibdev restrack id, so contexts on two VFs can share one. Freed
+ * by vfmig_restore_fini_close_all().
  *
  * Exactly one of the two snapshot arms is valid per entry, selected by
  * @is_dyn: the static-UAR (lib_uar_dyn=false) {meta, uar_table,
@@ -179,6 +180,16 @@ static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source_path(const char *so
 
 	for (p = vfmig_restored_ctxs; p; p = p->next)
 		if (!strcmp(p->source_cdev_path, source_cdev_path))
+			return p;
+	return NULL;
+}
+
+static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source(const char *source_ibdev, uint32_t source_ctxn)
+{
+	struct vfmig_restored_ctx *p;
+
+	for (p = vfmig_restored_ctxs; p; p = p->next)
+		if (p->source_ctxn == source_ctxn && !strcmp(p->source_ibdev, source_ibdev))
 			return p;
 	return NULL;
 }
@@ -1071,35 +1082,31 @@ static int vfmig_ensure_cdev_open(struct vfmig_restored_ctx *c)
 /*
  * RDMA_OPEN_UVERBS_CDEV hook. Core RDMA restore dispatches each source
  * uverbs-file image entry to the plugin that claimed its driver; we map
- * the entry to a cached destination context by its source ctxn, lazily
- * open + replay the ucontext (vfmig_ensure_cdev_open) on first use, and
- * return a dup'd fd for core to install as the workload's uverbs fd.
+ * the entry to a cached destination context by its source (ibdev, ctxn),
+ * lazily open + replay the ucontext (vfmig_ensure_cdev_open) on first
+ * use, and return a dup'd fd for core to install as the workload's
+ * uverbs fd.
  *
  * Returns the (non-negative) fd on success, -1 on any failure.
  */
 int rdma_mlx5_vfmig_plugin_open_uverbs_cdev(const UverbsFileEntry *uvfe)
 {
-	struct vfmig_restored_ctx *p, *c = NULL;
+	struct vfmig_restored_ctx *c;
 	int dup_fd;
 
 	if (!vfmig_active) {
 		pr_err("vfmig: open_uverbs_cdev called but plugin inactive (no tracked VFs at restore-side init?)\n");
 		return -1;
 	}
-	if (!uvfe->has_ctxn) {
-		pr_err("vfmig: open_uverbs_cdev: uvfe has no ctxn -- image too old\n");
+	if (!uvfe->has_ctxn || !uvfe->ib_dev) {
+		pr_err("vfmig: open_uverbs_cdev: uvfe has no ctxn or ib_dev -- image too old\n");
 		return -1;
 	}
 
-	for (p = vfmig_restored_ctxs; p; p = p->next) {
-		if (p->source_ctxn == uvfe->ctxn) {
-			c = p;
-			break;
-		}
-	}
+	c = vfmig_ctx_lookup_by_source(uvfe->ib_dev, uvfe->ctxn);
 	if (!c) {
-		pr_err("vfmig: open_uverbs_cdev: no cached ctx for uvfe.ctxn=%u ibdev=%s\n", uvfe->ctxn,
-		       uvfe->ib_dev ?: "?");
+		pr_err("vfmig: open_uverbs_cdev: no cached ctx for source ibdev=%s ctxn=%u\n", uvfe->ib_dev,
+		       uvfe->ctxn);
 		return -1;
 	}
 
@@ -1112,8 +1119,8 @@ int rdma_mlx5_vfmig_plugin_open_uverbs_cdev(const UverbsFileEntry *uvfe)
 		return -1;
 	}
 
-	pr_info("vfmig: open_uverbs_cdev: ctxn=%u -> dest_fd=%d (dup of cached fd=%d)\n", uvfe->ctxn, dup_fd,
-		c->dest_cdev_fd);
+	pr_info("vfmig: open_uverbs_cdev: ctxn=%u -> dest_fd=%d (dup of cached fd=%d) source_ibdev=%s dest_cdev=%s\n",
+		uvfe->ctxn, dup_fd, c->dest_cdev_fd, c->source_ibdev, c->dest_cdev_path);
 	return dup_fd;
 }
 
@@ -1491,17 +1498,16 @@ int rdma_mlx5_vfmig_plugin_resume_ibdev(const UverbsFileEntry *uvfe)
 
 	if (!vfmig_active)
 		return -ENOTSUP;
-	if (!uvfe->has_ctxn)
+	if (!uvfe->has_ctxn || !uvfe->ib_dev)
 		return -ENOTSUP;
 
 	/*
 	 * uvfe->ib_dev names the source device, so resolve through the
-	 * per-context cache instead: ctxn identifies the context we
-	 * restored, and its destination cdev path identifies the local VF.
+	 * per-context cache instead: (source ibdev, ctxn) identifies the
+	 * context we restored, and its destination cdev path identifies
+	 * the local VF.
 	 */
-	for (c = vfmig_restored_ctxs; c; c = c->next)
-		if (c->source_ctxn == uvfe->ctxn)
-			break;
+	c = vfmig_ctx_lookup_by_source(uvfe->ib_dev, uvfe->ctxn);
 	if (!c)
 		return -ENOTSUP;
 
