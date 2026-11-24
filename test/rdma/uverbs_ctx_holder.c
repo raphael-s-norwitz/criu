@@ -34,6 +34,15 @@
  * source vm_pgoffs) plus the plugin's UPDATE_VMA_MAP hook (remapping the
  * two ring VMAs onto the restored ucontext-bearing cdev).
  *
+ * If HOLDER_EXTRA_CTX=devA[,devB...] is set, also open one more context
+ * per listed device, each with a PD and a CQ. Listing two VFs gives
+ * contexts whose ctxns collide (ctxn is per-ibdev); listing the primary
+ * device gives two contexts on one device.
+ *
+ * At READY and on every SIGUSR1, "<status>.guids" is rewritten with one
+ * "<dev> <node_guid>" line per context (primary first), the GUID queried
+ * live, so the runner can tell which device each context is open on.
+ *
  * Then blocks until SIGTERM. SIGUSR1 re-queries the device and, per
  * mode, functionally exercises the post-restore state:
  *   - PD mode: register + deregister a small MR against the PD (reg_mr
@@ -55,10 +64,13 @@
  *     which likewise resolves by handle, proving RESTORE_QP reinstalled
  *     the uobject at the source qpn. The QP is destroyed before its CQ
  *     (a live QP pins its CQs).
+ *   - Each extra context: register + deregister an MR on its PD, then
+ *     poll and destroy its CQ.
  * Writes "OK" or "FAIL: ..." to the status file. The runner uses
  * SIGUSR1 after restore to confirm the context is still functional.
  */
 #define _GNU_SOURCE
+#include <endian.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -288,6 +300,147 @@ static int qp_to_rts(struct ibv_qp *qp, uint8_t port)
 	return 0;
 }
 
+/*
+ * HOLDER_EXTRA_CTX contexts: one ibv_context per listed device, each
+ * with a PD and a CQ, held alongside the primary context.
+ */
+#define MAX_EXTRA_CTX 8
+struct extra_ctx {
+	const char *dev;
+	struct ibv_context *ctx;
+	struct ibv_pd *pd;
+	struct ibv_cq *cq;
+};
+static struct extra_ctx g_extra[MAX_EXTRA_CTX];
+static int g_n_extra;
+
+static struct ibv_context *open_named_device(const char *devname)
+{
+	struct ibv_device **list;
+	struct ibv_context *ctx = NULL;
+	int num = 0, i;
+
+	list = ibv_get_device_list(&num);
+	if (!list)
+		return NULL;
+	for (i = 0; i < num; i++) {
+		if (strcmp(ibv_get_device_name(list[i]), devname) == 0) {
+			ctx = ibv_open_device(list[i]);
+			break;
+		}
+	}
+	if (i == num)
+		errno = ENODEV;
+	ibv_free_device_list(list);
+	return ctx;
+}
+
+static int open_extra_contexts(const char *spec)
+{
+	char *s = strdup(spec), *save = NULL, *tok;
+
+	if (!s)
+		return -1;
+	for (tok = strtok_r(s, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+		struct extra_ctx *e;
+
+		if (g_n_extra == MAX_EXTRA_CTX) {
+			fprintf(stderr, "HOLDER_EXTRA_CTX: more than %d devices\n", MAX_EXTRA_CTX);
+			return -1;
+		}
+		e = &g_extra[g_n_extra++];
+		e->dev = tok;
+		e->ctx = open_named_device(tok);
+		if (!e->ctx) {
+			fprintf(stderr, "extra ctx: ibv_open_device(%s): %s\n", tok, strerror(errno));
+			return -1;
+		}
+		e->pd = ibv_alloc_pd(e->ctx);
+		if (!e->pd) {
+			fprintf(stderr, "extra ctx: ibv_alloc_pd(%s): %s\n", tok, strerror(errno));
+			return -1;
+		}
+		e->cq = ibv_create_cq(e->ctx, 16, NULL, NULL, 0);
+		if (!e->cq) {
+			fprintf(stderr, "extra ctx: ibv_create_cq(%s): %s\n", tok, strerror(errno));
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Append "<dev> <node_guid>" for every context, live from the kernel,
+ * to @path, node_guid formatted as sysfs prints it. After a restore the
+ * runner checks each line against the destination VF it expects that
+ * context on: the device name is the source's (restored memory), the
+ * GUID is the device the context is really open on.
+ */
+static int write_ctx_guid(FILE *f, const char *dev, struct ibv_context *ctx)
+{
+	struct ibv_device_attr a;
+	uint64_t g;
+
+	if (ibv_query_device(ctx, &a))
+		return -1;
+	g = be64toh(a.node_guid);
+	fprintf(f, "%s %04x:%04x:%04x:%04x\n", dev, (unsigned)(g >> 48) & 0xffff, (unsigned)(g >> 32) & 0xffff,
+		(unsigned)(g >> 16) & 0xffff, (unsigned)g & 0xffff);
+	return 0;
+}
+
+static int write_guids(const char *devname)
+{
+	char path[4096];
+	FILE *f;
+	int i, rc = 0;
+
+	if (!g_status_path)
+		return 0;
+	snprintf(path, sizeof(path), "%s.guids", g_status_path);
+	f = fopen(path, "w");
+	if (!f)
+		return -1;
+	rc |= write_ctx_guid(f, devname, g_ctx);
+	for (i = 0; i < g_n_extra; i++)
+		rc |= write_ctx_guid(f, g_extra[i].dev, g_extra[i].ctx);
+	if (fclose(f))
+		rc = -1;
+	return rc;
+}
+
+/*
+ * An extra context must still be live: register an MR on its PD, then
+ * poll and destroy its CQ (a CQ ring remapped onto another context
+ * faults or reads garbage).
+ */
+static int verify_extra(struct extra_ctx *e, char *msg, size_t msglen)
+{
+	static char buf[4096] __attribute__((aligned(4096)));
+	struct ibv_wc wc[4];
+	struct ibv_mr *mr;
+
+	mr = ibv_reg_mr(e->pd, buf, sizeof(buf), IBV_ACCESS_LOCAL_WRITE);
+	if (!mr) {
+		snprintf(msg, msglen, "FAIL: extra ctx %s: ibv_reg_mr: %s", e->dev, strerror(errno));
+		return -1;
+	}
+	if (ibv_dereg_mr(mr)) {
+		snprintf(msg, msglen, "FAIL: extra ctx %s: ibv_dereg_mr: %s", e->dev, strerror(errno));
+		return -1;
+	}
+	if (ibv_poll_cq(e->cq, 4, wc) < 0) {
+		snprintf(msg, msglen, "FAIL: extra ctx %s: ibv_poll_cq: %s", e->dev, strerror(errno));
+		return -1;
+	}
+	if (ibv_destroy_cq(e->cq)) {
+		snprintf(msg, msglen, "FAIL: extra ctx %s: ibv_destroy_cq: %s", e->dev, strerror(errno));
+		return -1;
+	}
+	e->cq = NULL;
+	return 0;
+}
+
 static void write_status(const char *line)
 {
 	FILE *f;
@@ -402,14 +555,22 @@ int main(int argc, char **argv)
 	if (getenv("HOLDER_PD_MR_PROBES"))
 		pd_mr_probes = atoi(getenv("HOLDER_PD_MR_PROBES"));
 
+	if (getenv("HOLDER_EXTRA_CTX") && open_extra_contexts(getenv("HOLDER_EXTRA_CTX")))
+		return 2;
+
 	signal(SIGTERM, on_sigterm);
 	signal(SIGINT, on_sigterm);
 	signal(SIGUSR1, on_sigusr1);
 
-	printf("READY pid=%d ctx=%s async_fd=%d pd=%d mr_lkey=0x%x mr_rkey=0x%x cq=%d qp=%d qpn=%d\n", getpid(),
-	       devname, g_ctx->async_fd, g_pd ? (int)g_pd->handle : -1, g_mr_lkey, g_mr_rkey,
-	       g_cq ? (int)g_cq->handle : -1, g_qp ? (int)g_qp->handle : -1, g_qp ? (int)g_qp->qp_num : -1);
+	printf("READY pid=%d ctx=%s async_fd=%d pd=%d mr_lkey=0x%x mr_rkey=0x%x cq=%d qp=%d qpn=%d extra_ctx=%d\n",
+	       getpid(), devname, g_ctx->async_fd, g_pd ? (int)g_pd->handle : -1, g_mr_lkey, g_mr_rkey,
+	       g_cq ? (int)g_cq->handle : -1, g_qp ? (int)g_qp->handle : -1, g_qp ? (int)g_qp->qp_num : -1,
+	       g_n_extra);
 	fflush(stdout);
+	if (write_guids(devname)) {
+		fprintf(stderr, "write_guids: %s\n", strerror(errno));
+		return 2;
+	}
 	write_status("READY");
 
 	while (!g_terminate) {
@@ -438,6 +599,12 @@ int main(int argc, char **argv)
 					rc = verify_cq(msg, sizeof(msg));
 				for (int i = 0; rc == 0 && pd_only && i < pd_mr_probes; i++)
 					rc = verify_pd(msg, sizeof(msg));
+				if (rc == 0 && write_guids(devname)) {
+					snprintf(msg, sizeof(msg), "FAIL: writing context GUIDs");
+					rc = -1;
+				}
+				for (int i = 0; rc == 0 && i < g_n_extra; i++)
+					rc = verify_extra(&g_extra[i], msg, sizeof(msg));
 				write_status(rc ? msg : "OK");
 			}
 		}
@@ -452,6 +619,12 @@ int main(int argc, char **argv)
 		ibv_destroy_cq(g_cq);
 	if (g_pd)
 		ibv_dealloc_pd(g_pd);
+	for (i = 0; i < g_n_extra; i++) {
+		if (g_extra[i].cq)
+			ibv_destroy_cq(g_extra[i].cq);
+		ibv_dealloc_pd(g_extra[i].pd);
+		ibv_close_device(g_extra[i].ctx);
+	}
 	ibv_close_device(g_ctx);
 	return 0;
 }
