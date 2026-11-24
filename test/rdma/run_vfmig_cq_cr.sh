@@ -260,9 +260,10 @@ echo 1 >"$SRIOV_NUMVFS"
 # Tracked so QUERY_VF surfaces the stamped vf_uuid; stamp the same UUID.
 # Deliberately do NOT bind or enable_migratable -- the restore tool's LOAD
 # path drives both.
+DEST_BDF="$(readlink "$PF_DEV/virtfn0" | xargs basename)"
+ensure_dma_domain "$DEST_BDF"
 "$VFMIG_TOOL" "$PF" set_tracked 0 1 "$IOVA_BITS"
 "$VFMIG_TOOL" "$PF" set_vf_uuid 0 "$VF_UUID"
-DEST_BDF="$(readlink "$PF_DEV/virtfn0" | xargs basename)"
 [[ ! -e "/sys/bus/pci/devices/$DEST_BDF/driver" ]] \
 	|| die "destination VF $DEST_BDF is already bound before prerestore (expected unbound)"
 note "destination VF: vf_bdf=$DEST_BDF (unbound; UUID stamped)"
