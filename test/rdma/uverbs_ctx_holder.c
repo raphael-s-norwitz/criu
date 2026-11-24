@@ -39,6 +39,13 @@
  * contexts whose ctxns collide (ctxn is per-ibdev); listing the primary
  * device gives two contexts on one device.
  *
+ * If HOLDER_UNRESTORABLE=cc|srq|wq|rwq is set, also create one object
+ * restore cannot reproduce (a completion channel, an SRQ, a WQ, or an
+ * RWQ indirection table over one WQ), on its own PD and CQ where it
+ * needs them. The dump must refuse the context. If the device cannot
+ * create the object, the status file gets "UNSUPPORTED: ..." and the
+ * holder exits 3.
+ *
  * At READY and on every SIGUSR1, "<status>.guids" is rewritten with one
  * "<dev> <node_guid>" line per context (primary first), the GUID queried
  * live, so the runner can tell which device each context is open on.
@@ -455,6 +462,111 @@ static void write_status(const char *line)
 	fclose(f);
 }
 
+static struct {
+	struct ibv_comp_channel *cc;
+	struct ibv_pd *pd;
+	struct ibv_cq *cq;
+	struct ibv_srq *srq;
+	struct ibv_wq *wq;
+	struct ibv_rwq_ind_table *rwq;
+} g_unr;
+
+/*
+ * HOLDER_UNRESTORABLE: create the object @kind names. Returns 0 on
+ * success, 3 if the device cannot create it (status file says
+ * UNSUPPORTED), 2 on any other failure.
+ */
+static int create_unrestorable(const char *kind)
+{
+	char msg[160];
+	const char *what;
+
+	if (!strcmp(kind, "cc")) {
+		what = "ibv_create_comp_channel";
+		g_unr.cc = ibv_create_comp_channel(g_ctx);
+		if (g_unr.cc)
+			return 0;
+		goto fail;
+	}
+	if (strcmp(kind, "srq") && strcmp(kind, "wq") && strcmp(kind, "rwq")) {
+		fprintf(stderr, "HOLDER_UNRESTORABLE: unknown kind '%s' (want cc, srq, wq or rwq)\n", kind);
+		return 2;
+	}
+
+	g_unr.pd = ibv_alloc_pd(g_ctx);
+	if (!g_unr.pd) {
+		fprintf(stderr, "HOLDER_UNRESTORABLE: ibv_alloc_pd: %s\n", strerror(errno));
+		return 2;
+	}
+
+	if (!strcmp(kind, "srq")) {
+		struct ibv_srq_init_attr sia = { .attr = { .max_wr = 16, .max_sge = 1 } };
+
+		what = "ibv_create_srq";
+		g_unr.srq = ibv_create_srq(g_unr.pd, &sia);
+		if (g_unr.srq)
+			return 0;
+		goto fail;
+	}
+
+	g_unr.cq = ibv_create_cq(g_ctx, 16, NULL, NULL, 0);
+	if (!g_unr.cq) {
+		fprintf(stderr, "HOLDER_UNRESTORABLE: ibv_create_cq: %s\n", strerror(errno));
+		return 2;
+	}
+
+	struct ibv_wq_init_attr wia = {
+		.wq_type = IBV_WQT_RQ,
+		.max_wr = 16,
+		.max_sge = 1,
+		.pd = g_unr.pd,
+		.cq = g_unr.cq,
+	};
+
+	what = "ibv_create_wq";
+	g_unr.wq = ibv_create_wq(g_ctx, &wia);
+	if (!g_unr.wq)
+		goto fail;
+	if (!strcmp(kind, "wq"))
+		return 0;
+
+	struct ibv_rwq_ind_table_init_attr ria = {
+		.log_ind_tbl_size = 0,
+		.ind_tbl = &g_unr.wq,
+	};
+
+	what = "ibv_create_rwq_ind_table";
+	g_unr.rwq = ibv_create_rwq_ind_table(g_ctx, &ria);
+	if (g_unr.rwq)
+		return 0;
+
+fail:
+	if (errno == EOPNOTSUPP || errno == ENOSYS) {
+		snprintf(msg, sizeof(msg), "UNSUPPORTED: %s: %s", what, strerror(errno));
+		write_status(msg);
+		fprintf(stderr, "%s\n", msg);
+		return 3;
+	}
+	fprintf(stderr, "HOLDER_UNRESTORABLE: %s: %s\n", what, strerror(errno));
+	return 2;
+}
+
+static void destroy_unrestorable(void)
+{
+	if (g_unr.rwq)
+		ibv_destroy_rwq_ind_table(g_unr.rwq);
+	if (g_unr.wq)
+		ibv_destroy_wq(g_unr.wq);
+	if (g_unr.srq)
+		ibv_destroy_srq(g_unr.srq);
+	if (g_unr.cq)
+		ibv_destroy_cq(g_unr.cq);
+	if (g_unr.pd)
+		ibv_dealloc_pd(g_unr.pd);
+	if (g_unr.cc)
+		ibv_destroy_comp_channel(g_unr.cc);
+}
+
 int main(int argc, char **argv)
 {
 	const char *devname = "rxe0";
@@ -558,6 +670,13 @@ int main(int argc, char **argv)
 	if (getenv("HOLDER_EXTRA_CTX") && open_extra_contexts(getenv("HOLDER_EXTRA_CTX")))
 		return 2;
 
+	if (getenv("HOLDER_UNRESTORABLE")) {
+		int rc = create_unrestorable(getenv("HOLDER_UNRESTORABLE"));
+
+		if (rc)
+			return rc;
+	}
+
 	signal(SIGTERM, on_sigterm);
 	signal(SIGINT, on_sigterm);
 	signal(SIGUSR1, on_sigusr1);
@@ -619,6 +738,7 @@ int main(int argc, char **argv)
 		ibv_destroy_cq(g_cq);
 	if (g_pd)
 		ibv_dealloc_pd(g_pd);
+	destroy_unrestorable();
 	for (i = 0; i < g_n_extra; i++) {
 		if (g_extra[i].cq)
 			ibv_destroy_cq(g_extra[i].cq);
