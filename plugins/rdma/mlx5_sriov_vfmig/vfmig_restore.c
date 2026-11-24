@@ -134,6 +134,11 @@ static struct vfmig_restored_vf *vfmig_restored_vf_lookup_by_uuid(const uint8_t 
  * per-ibdev restrack id, so contexts on two VFs can share one. Freed
  * by vfmig_restore_fini_close_all().
  *
+ * Every entry's destination fd stays open until fini, after all
+ * contexts are open: mlx5 refuses a further restore-mode GET_CONTEXT
+ * for a LOAD once any context from it has been destroyed, so closing
+ * one context of a VF before its siblings are open would fail them.
+ *
  * Exactly one of the two snapshot arms is valid per entry, selected by
  * @is_dyn: the static-UAR (lib_uar_dyn=false) {meta, uar_table,
  * bfreg_count} or the dyn-UAR (lib_uar_dyn=true) record array.
@@ -1069,6 +1074,10 @@ static int vfmig_ensure_cdev_open(struct vfmig_restored_ctx *c)
 		vfmig_log_td(c, adopted);
 	}
 
+	/*
+	 * Parked, not closed: it must outlive every sibling context's open
+	 * (see struct vfmig_restored_ctx). Only fini closes it.
+	 */
 	fd = vfmig_park_fd_high(fd);
 	if (fd < 0)
 		return -1;

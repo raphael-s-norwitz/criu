@@ -183,11 +183,20 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 		return -1;
 	}
 
+	/*
+	 * One context per VF: restore remaps a context's UAR VMAs by the
+	 * source cdev path (UPDATE_VMA_MAP), which every context on the VF
+	 * shares, so a second context's doorbells would land on the first
+	 * context's UARs. Fail the dump before SAVE rather than write an
+	 * image restore must refuse.
+	 */
 	if (c->uctx_captured) {
-		pr_warn("vfmig: dump-uctx: ibdev=%s already snapshotted (ctxn=%u); v0 keeps the first, ignoring "
-			"ctxn=%u\n",
-			ibdev, c->ctxn, ctxn);
-		return 0;
+		if (c->ctxn == ctxn)
+			return 0;
+		pr_err("vfmig: dump-uctx: ibdev=%s holds contexts ctxn=%u and ctxn=%u; more than one uverbs context "
+		       "per VF is not supported\n",
+		       ibdev, c->ctxn, ctxn);
+		return -1;
 	}
 
 	/*
