@@ -8,7 +8,7 @@
  *   vfmig_query_dyn_uars / vfmig_snapshot_dyn_uars (dyn-UAR mode)
  *
  * Restore-side surface:
- *   vfmig_send_get_context_v2  (legacy GET_CONTEXT alloc, VFMIG_RESTORE)
+ *   vfmig_send_get_context_v2  (ioctl GET_CONTEXT alloc, VFMIG_RESTORE)
  *   vfmig_restore_uctx         (RESTORE_UCONTEXT, static-UAR replay)
  *   vfmig_restore_dyn_uars     (RESTORE_DYN_UARS, dyn-UAR replay)
  *
@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <rdma/ib_user_verbs.h>
+#include <rdma/ib_user_ioctl_cmds.h>
 #include <rdma/ib_user_ioctl_verbs.h>
 #include <rdma/rdma_user_ioctl_cmds.h>
 
@@ -467,9 +468,11 @@ int vfmig_query_qp_sq_psn(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq
 }
 
 /*
- * Allocate a fresh ucontext on @fd via the legacy write()-based
- * IB_USER_VERBS_CMD_GET_CONTEXT command, with the mlx5 driver payload
- * appended. @flags carries the MLX5_IB_ALLOC_UCTX_* bits (the restore
+ * Allocate a fresh ucontext on @fd via UVERBS_METHOD_GET_CONTEXT, with
+ * the mlx5 driver payload in UHW_IN / UHW_OUT. Unlike the write()
+ * command, the ioctl creates no async event file: core restore
+ * allocates the context's default one itself, from the image, so it
+ * must be the first. @flags carries the MLX5_IB_ALLOC_UCTX_* bits (the restore
  * path sets MLX5_IB_ALLOC_UCTX_VFMIG_RESTORE so the kernel leaves the
  * UAR table empty and arms vfmig_restore_pending for the follow-up
  * RESTORE_UCONTEXT verb).
@@ -494,46 +497,38 @@ int vfmig_query_qp_sq_psn(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq
 int vfmig_send_get_context_v2(int fd, uint32_t flags, uint64_t lib_caps, uint32_t total_bfregs, uint32_t ll_bfregs,
 			      uint8_t max_cqe_version, const struct mlx5_ib_vfmig_ucontext_meta_local *adopt_td)
 {
+	struct mlx5_ib_alloc_ucontext_req_v2_local req = {};
+	struct mlx5_ib_alloc_ucontext_resp_local resp = {};
 	struct {
-		struct ib_uverbs_cmd_hdr hdr;
-		struct ib_uverbs_get_context get_ctx;
-		struct mlx5_ib_alloc_ucontext_req_v2_local req;
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[2];
 	} cmd = {};
-	struct {
-		struct ib_uverbs_get_context_resp resp;
-		struct mlx5_ib_alloc_ucontext_resp_local drv;
-	} resp = {};
-	ssize_t n;
 
-	cmd.hdr.command = IB_USER_VERBS_CMD_GET_CONTEXT;
-	cmd.hdr.in_words = sizeof(cmd) / 4;
-	cmd.hdr.out_words = sizeof(resp) / 4;
-	cmd.get_ctx.response = (uintptr_t)&resp;
-	cmd.req.total_num_bfregs = total_bfregs;
-	cmd.req.num_low_latency_bfregs = ll_bfregs;
-	cmd.req.flags = flags;
-	cmd.req.max_cqe_version = max_cqe_version;
-	cmd.req.lib_caps = lib_caps;
+	req.total_num_bfregs = total_bfregs;
+	req.num_low_latency_bfregs = ll_bfregs;
+	req.flags = flags;
+	req.max_cqe_version = max_cqe_version;
+	req.lib_caps = lib_caps;
 	if (adopt_td) {
-		cmd.req.flags |= MLX5_IB_ALLOC_UCTX_VFMIG_ADOPT_TD;
-		cmd.req.vfmig_tdn = adopt_td->tdn;
-		cmd.req.vfmig_td_uid = adopt_td->td_uid;
+		req.flags |= MLX5_IB_ALLOC_UCTX_VFMIG_ADOPT_TD;
+		req.vfmig_tdn = adopt_td->tdn;
+		req.vfmig_td_uid = adopt_td->td_uid;
 	}
 
-	n = write(fd, &cmd, sizeof(cmd));
-	if (n < 0)
+	cmd.hdr.object_id = UVERBS_OBJECT_DEVICE;
+	cmd.hdr.method_id = UVERBS_METHOD_GET_CONTEXT;
+	cmd.hdr.driver_id = RDMA_DRIVER_MLX5;
+	cmd.attrs[0].attr_id = UVERBS_ATTR_UHW_IN;
+	cmd.attrs[0].len = sizeof(req);
+	cmd.attrs[0].data = (uintptr_t)&req;
+	cmd.attrs[1].attr_id = UVERBS_ATTR_UHW_OUT;
+	cmd.attrs[1].len = sizeof(resp);
+	cmd.attrs[1].data = (uintptr_t)&resp;
+	cmd.hdr.num_attrs = 2;
+	cmd.hdr.length = sizeof(cmd.hdr) + 2 * sizeof(cmd.attrs[0]);
+
+	if (ioctl(fd, RDMA_VERBS_IOCTL, &cmd) < 0)
 		return -errno;
-	if ((size_t)n != sizeof(cmd))
-		return -EIO;
-	/*
-	 * The legacy GET_CONTEXT path always installs a fresh
-	 * async-event fd in our fdtable and returns its number via
-	 * resp.async_fd. We don't use it -- criu reconstructs the
-	 * workload's async-event fd separately -- and leaving it around
-	 * occupies a low fd slot the later fd-install pass would collide
-	 * with. Drop it as soon as the response is parsed.
-	 */
-	close((int)resp.resp.async_fd);
 	return 0;
 }
 

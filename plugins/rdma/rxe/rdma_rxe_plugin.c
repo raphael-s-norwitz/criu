@@ -353,46 +353,38 @@ static int rxe_read_sysfs(const char *path, char *buf, size_t buflen)
 /*
  * Issue IB_USER_VERBS_CMD_GET_CONTEXT via the legacy write() path with
  * RXE_ALLOC_UCTX_RESTORE_MODE in the trailing rxe_alloc_ucontext_req
- * driver_data.
- *
- * The RDMA_VERBS_IOCTL UVERBS_METHOD_GET_CONTEXT path doesn't currently
- * accept driver-specific data (no UHW attribute defined for it), so the
- * rxe restore-mode flag has to travel in udata via the legacy write()
- * path -- the canonical way to hand a per-driver alloc-ucontext-req to
- * the driver hook until a "UHW on UVERBS_METHOD_GET_CONTEXT" kernel
- * patch lands.
+ * driver_data, carried as UVERBS_METHOD_GET_CONTEXT's UHW_IN. Unlike
+ * the write() command, the ioctl creates no async event file: core
+ * restore allocates the context's default one itself, from the image,
+ * so it must be the first.
  *
  * Restore mode is unconditional here: RDMA_OPEN_UVERBS_CDEV is only
  * invoked on the restore path, and the kernel rxe_ucontext.restore_mode
  * bit is sticky-and-harmless -- it only gates the per-class
  * UVERBS_METHOD_RESTORE_<TYPE> dispatchers, which non-restoring callers
- * never issue. Closes the vestigial async_fd the kernel installs; CRIU
- * reconstructs the workload's async-event fd separately.
+ * never issue.
  *
  * Returns 0 on success, -errno on failure.
  */
 static int rxe_send_get_context_restore(int fd)
 {
+	struct rxe_alloc_ucontext_req_local req = { .flags = CRIU_RXE_ALLOC_UCTX_RESTORE_MODE };
 	struct {
-		struct ib_uverbs_cmd_hdr hdr;
-		struct ib_uverbs_get_context get_ctx;
-		struct rxe_alloc_ucontext_req_local req;
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[1];
 	} cmd = {};
-	struct ib_uverbs_get_context_resp resp = {};
-	ssize_t n;
 
-	cmd.hdr.command = IB_USER_VERBS_CMD_GET_CONTEXT;
-	cmd.hdr.in_words = sizeof(cmd) / 4;
-	cmd.hdr.out_words = sizeof(resp) / 4;
-	cmd.get_ctx.response = (uintptr_t)&resp;
-	cmd.req.flags = CRIU_RXE_ALLOC_UCTX_RESTORE_MODE;
+	cmd.hdr.object_id = UVERBS_OBJECT_DEVICE;
+	cmd.hdr.method_id = UVERBS_METHOD_GET_CONTEXT;
+	cmd.hdr.driver_id = RDMA_DRIVER_RXE;
+	cmd.attrs[0].attr_id = UVERBS_ATTR_UHW_IN;
+	cmd.attrs[0].len = sizeof(req);
+	cmd.attrs[0].data = (uintptr_t)&req;
+	cmd.hdr.num_attrs = 1;
+	cmd.hdr.length = sizeof(cmd.hdr) + sizeof(cmd.attrs[0]);
 
-	n = write(fd, &cmd, sizeof(cmd));
-	if (n < 0)
+	if (ioctl(fd, RDMA_VERBS_IOCTL, &cmd) < 0)
 		return -errno;
-	if ((size_t)n != sizeof(cmd))
-		return -EIO;
-	close((int)resp.async_fd);
 	return 0;
 }
 

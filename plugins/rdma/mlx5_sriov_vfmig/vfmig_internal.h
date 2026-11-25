@@ -150,8 +150,9 @@ int vfmig_query_qp_sq_psn(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq
  * Restore-side ucontext replay (static-UAR mode). Mirror of the QUERY
  * surface above, consumed by the restore-side cdev-open path:
  *
- *   vfmig_send_get_context_v2()  legacy IB_USER_VERBS_CMD_GET_CONTEXT
- *                                alloc with the mlx5 driver payload;
+ *   vfmig_send_get_context_v2()  UVERBS_METHOD_GET_CONTEXT alloc with
+ *                                the mlx5 driver payload and no async
+ *                                event file;
  *                                @flags carries VFMIG_RESTORE so the
  *                                kernel arms the restore-pending gate;
  *                                a non-NULL @adopt_td adds

@@ -66,6 +66,8 @@ struct rdma_dumped_ufile {
 	char ibdev[64];
 	int holder_uctx_fd;
 	int holder_fd_no; /* the fd number @pid held the cdev at */
+	uint32_t async_file_id; /* image id of the context's one async event file */
+	bool has_async_file;
 	struct list_head link;
 };
 extern struct list_head rdma_dumped_ufiles;
