@@ -5,7 +5,8 @@
  * uverbs-context capture pass in uverbsfd.c *before* the datapath
  * freeze: for each in-tree ucontext, asks NLDEV to enumerate its
  * uobjects and, per class, issues the live queries the entry needs
- * (core QUERY_MR, the standard QUERY_QP for cap, and the owning
+ * (core QUERY_MR, the standard QUERY_QP for cap, core
+ * CHECKPOINT_QUERY_EVENTS for CQ and QP event state, and the owning
  * plugin's QUERY_CQ / QUERY_QP). Each built rdma_uobj_entry is packed
  * into an in-memory capture list with its ufile_id deferred.
  *
@@ -323,6 +324,103 @@ static int dmabuf_fds_append(int fd, uint32_t *index_out)
 #ifndef UVERBS_ATTR_MR_UNBIND_DMABUF_HANDLE
 #define UVERBS_ATTR_MR_UNBIND_DMABUF_HANDLE 0
 #endif
+
+/*
+ * UAPI lag shim for UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS (enum
+ * uverbs_methods_restore / uverbs_attrs_checkpoint_query_events) and its
+ * response, struct ib_uverbs_uobj_events (ib_user_ioctl_verbs.h). Same
+ * numeric-copy rationale as above; a kernel without the method fails it
+ * with -EPROTONOSUPPORT.
+ */
+#ifndef CONFIG_HAS_UVERBS_OBJECT_RESTORE
+#define RDMA_UVERBS_OBJECT_RESTORE 20
+#else
+#define RDMA_UVERBS_OBJECT_RESTORE UVERBS_OBJECT_RESTORE
+#endif
+#ifndef UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS
+#define UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS 4
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE
+#define UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE 0
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE
+#define UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE 1
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP
+#define UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP 2
+#endif
+
+struct rdma_uobj_events {
+	uint64_t user_handle;
+	uint32_t async_file_id; /* 0: the object has no async event file */
+	uint32_t comp_channel_id;
+	uint32_t async_events_reported;
+	uint32_t comp_events_reported;
+	uint32_t async_events_queued;
+	uint32_t comp_events_queued;
+};
+_Static_assert(sizeof(struct rdma_uobj_events) == 32, "struct ib_uverbs_uobj_events is 32 bytes");
+
+/*
+ * CHECKPOINT_QUERY_EVENTS on @cmd_fd (a dup sharing the dumpee's
+ * ucontext) for the CQ (@is_cq) or QP at ufile handle @handle. Core
+ * uverb, so driver-agnostic; @driver_id must still match the context.
+ * Returns 0 or -errno.
+ */
+static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, bool is_cq, uint32_t handle,
+				  struct rdma_uobj_events *resp)
+{
+	struct {
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[2];
+	} cmd = {};
+
+	memset(resp, 0, sizeof(*resp));
+	cmd.hdr.object_id = RDMA_UVERBS_OBJECT_RESTORE;
+	cmd.hdr.method_id = UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS;
+	cmd.hdr.driver_id = driver_id;
+
+	cmd.attrs[0].attr_id = is_cq ? UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE :
+				       UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE;
+	cmd.attrs[0].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[0].data = handle;
+
+	cmd.attrs[1].attr_id = UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP;
+	cmd.attrs[1].len = sizeof(*resp);
+	cmd.attrs[1].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[1].data = (uintptr_t)resp;
+
+	cmd.hdr.num_attrs = 2;
+	cmd.hdr.length = sizeof(cmd.hdr) + 2 * sizeof(cmd.attrs[0]);
+
+	return ioctl(cmd_fd, RDMA_VERBS_IOCTL, &cmd) < 0 ? -errno : 0;
+}
+
+/*
+ * Read @what's (a CQ or QP at @handle) event state into @ev, refusing an
+ * object with no async event file: its events are dropped on the
+ * source, and RESTORE_CQ / RESTORE_QP need one.
+ */
+static int uobj_capture_events(const struct rdma_dumped_ufile *uf, const char *what, bool is_cq, uint32_t handle,
+			       struct rdma_uobj_events *ev)
+{
+	int rc;
+
+	rc = rdma_query_uobj_events(uf->holder_uctx_fd, uf->kernel_driver_id, is_cq, handle, ev);
+	if (rc) {
+		pr_err("uobj DAG: CHECKPOINT_QUERY_EVENTS(%s handle=%u) on ibdev=%s ctxn=%u failed: %s%s\n", what,
+		       handle, uf->ibdev, uf->ctxn, strerror(-rc),
+		       rc == -EPROTONOSUPPORT ? " (kernel lacks the checkpoint queries)" : "");
+		return -1;
+	}
+	if (!ev->async_file_id) {
+		pr_err("uobj DAG: %s handle=%u on ibdev=%s ctxn=%u has no async event file; refusing to dump: "
+		       "its events are dropped, and restore requires one\n",
+		       what, handle, uf->ibdev, uf->ctxn);
+		return -1;
+	}
+	return 0;
+}
 
 /*
  * Detach MR @handle from its dma-buf, keeping the key. Core uverb, so it
@@ -1003,6 +1101,7 @@ static int uobj_cq_cb(const struct rdma_nl_res_entry *e, void *arg)
 	struct uobj_walk_ctx *w = arg;
 	struct rdma_dumped_ufile *uf;
 	ProtobufCBinaryData plugin_blob = {};
+	struct rdma_uobj_events ev;
 	RdmaUobjEntry pe;
 	RdmaCqAttrs attrs;
 	int rc;
@@ -1047,6 +1146,11 @@ static int uobj_cq_cb(const struct rdma_nl_res_entry *e, void *arg)
 	attrs.has_cqe_count = true;
 	attrs.cqe_count = e->cq.cqe;
 	pe.cq = &attrs;
+
+	if (uobj_capture_events(uf, "CQ", true, e->ufile_handle, &ev))
+		return (w->err = -1);
+	attrs.has_user_handle = true;
+	attrs.user_handle = ev.user_handle;
 
 	/*
 	 * Per-driver CQ payload: the plugin issues its QUERY_CQ on the
@@ -1105,6 +1209,7 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 	struct rdma_dumped_ufile *uf;
 	struct ib_uverbs_query_qp_resp qp_resp;
 	ProtobufCBinaryData plugin_blob = {};
+	struct rdma_uobj_events ev;
 	RdmaUobjEntry pe;
 	RdmaQpAttrs attrs;
 	RdmaQpCap cap;
@@ -1142,6 +1247,9 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 		       e->qp.lqpn, w->ib->ibdev);
 		return (w->err = -1);
 	}
+
+	if (uobj_capture_events(uf, "QP", false, e->ufile_handle, &ev))
+		return (w->err = -1);
 
 	rdma_uobj_entry__init(&pe);
 	pe.hw_driver_id = uf->criu_driver;

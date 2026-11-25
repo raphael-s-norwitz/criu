@@ -241,6 +241,7 @@ struct rst_rdma_cq {
 	u32 cqe;
 	u32 comp_vector;
 	u32 flags;
+	u64 user_handle;
 	u32 uhw_in_len; /* 0 -> no UHW_IN attr */
 	u8 uhw_in_buf[RST_RDMA_CQ_UHW_IN_MAX];
 };

@@ -521,10 +521,9 @@ static int uobj_restore_pd(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobj
  * pages, so master's mm is fine. Drivers that pin the ring from
  * current->mm (mlx5) will instead defer to the pie in a later milestone.
  *
- * user_handle is 0 in v0: the source cq_context cookie is not captured
- * (QUERY_CQ/NLDEV don't expose it) and matters only for comp_channel /
- * async-event delivery, neither of which v0 restores. ibv_poll_cq does
- * not consult it.
+ * user_handle is the source CQ's, from CHECKPOINT_QUERY_EVENTS: the CQ's
+ * async events now reach the process's own async event file, and
+ * rdma-core dereferences the tag they carry.
  *
  * Returns 0 on success, -errno on ioctl failure (a too-old kernel
  * returns -EOPNOTSUPP for the unknown UVERBS_OBJECT_RESTORE), or the
@@ -539,19 +538,23 @@ static int rdma_send_restore_cq(int cmd_fd, uint32_t criu_driver, uint32_t kerne
 	struct rdma_uhw_spec uhw = {};
 	const RdmaCqAttrs *attrs = e->cq;
 	uint32_t cqe = 0, comp_vector = 0, flags = 0, resp_cqe = 0;
-	uint64_t user_handle = 0;
+	uint64_t user_handle;
 	void *uhw_out_actual = NULL;
 	unsigned int n = 0;
 	int rc;
 
-	if (attrs) {
-		if (attrs->has_cqe_count)
-			cqe = attrs->cqe_count;
-		if (attrs->has_comp_vector)
-			comp_vector = attrs->comp_vector;
-		if (attrs->has_flags)
-			flags = attrs->flags;
+	if (!attrs || !attrs->has_user_handle) {
+		pr_err("uobj DAG: CQ handle=%u has no user_handle in the image; re-dump with current criu\n",
+		       e->ufile_handle);
+		return -EINVAL;
 	}
+	user_handle = attrs->user_handle;
+	if (attrs->has_cqe_count)
+		cqe = attrs->cqe_count;
+	if (attrs->has_comp_vector)
+		comp_vector = attrs->comp_vector;
+	if (attrs->has_flags)
+		flags = attrs->flags;
 
 	rc = rdma_dispatch_restore_cq_uhw_pack(criu_driver, e, &uhw);
 	if (rc)
@@ -1203,6 +1206,7 @@ struct rdma_pending_cq {
 	uint32_t cqe;
 	uint32_t comp_vector;
 	uint32_t flags;
+	uint64_t user_handle;
 	int cmd_fd_dup;
 	uint32_t uhw_in_len; /* 0 -> UHW-less RESTORE_CQ */
 	uint8_t uhw_in_buf[RST_RDMA_CQ_UHW_IN_MAX];
@@ -1243,14 +1247,17 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 		return -1;
 	}
 
-	if (attrs) {
-		if (attrs->has_cqe_count)
-			cqe = attrs->cqe_count;
-		if (attrs->has_comp_vector)
-			comp_vector = attrs->comp_vector;
-		if (attrs->has_flags)
-			flags = attrs->flags;
+	if (!attrs || !attrs->has_user_handle) {
+		pr_err("uobj DAG: CQ handle=%u has no user_handle in the image; re-dump with current criu\n",
+		       e->ufile_handle);
+		return -1;
 	}
+	if (attrs->has_cqe_count)
+		cqe = attrs->cqe_count;
+	if (attrs->has_comp_vector)
+		comp_vector = attrs->comp_vector;
+	if (attrs->has_flags)
+		flags = attrs->flags;
 
 	/*
 	 * Reshape the driver-private UHW_IN here, master-side, while the
@@ -1307,6 +1314,7 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	p->cqe = cqe;
 	p->comp_vector = comp_vector;
 	p->flags = flags;
+	p->user_handle = attrs->user_handle;
 	p->cmd_fd_dup = dup_fd;
 	p->uhw_in_len = uhw_in_len;
 	if (uhw_in_len)
@@ -1676,6 +1684,7 @@ int rdma_prepare_rdma_cqs(struct task_restore_args *ta)
 		r->cqe = p->cqe;
 		r->comp_vector = p->comp_vector;
 		r->flags = p->flags;
+		r->user_handle = p->user_handle;
 		r->uhw_in_len = p->uhw_in_len;
 		if (p->uhw_in_len)
 			memcpy(r->uhw_in_buf, p->uhw_in_buf, p->uhw_in_len);

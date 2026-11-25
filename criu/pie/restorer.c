@@ -1238,7 +1238,7 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_USER_HANDLE;
 	cmd.attrs[n].len = sizeof(uint64_t);
 	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
-	cmd.attrs[n].data = 0;
+	cmd.attrs[n].data = r->user_handle;
 	n++;
 
 	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_COMP_VECTOR;
