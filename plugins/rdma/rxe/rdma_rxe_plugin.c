@@ -351,9 +351,10 @@ static int rxe_read_sysfs(const char *path, char *buf, size_t buflen)
 }
 
 /*
- * Issue IB_USER_VERBS_CMD_GET_CONTEXT via the legacy write() path with
- * RXE_ALLOC_UCTX_RESTORE_MODE in the trailing rxe_alloc_ucontext_req
- * driver_data, carried as UVERBS_METHOD_GET_CONTEXT's UHW_IN. Unlike
+ * Issue UVERBS_METHOD_GET_CONTEXT with RXE_ALLOC_UCTX_RESTORE_MODE in
+ * an rxe_alloc_ucontext_req carried as UHW_IN. At 8 bytes the request
+ * fits in the attribute, and the kernel reads attributes up to 8 bytes
+ * from the data field itself rather than through it as a pointer. Unlike
  * the write() command, the ioctl creates no async event file: core
  * restore allocates the context's default one itself, from the image,
  * so it must be the first.
@@ -379,7 +380,8 @@ static int rxe_send_get_context_restore(int fd)
 	cmd.hdr.driver_id = RDMA_DRIVER_RXE;
 	cmd.attrs[0].attr_id = UVERBS_ATTR_UHW_IN;
 	cmd.attrs[0].len = sizeof(req);
-	cmd.attrs[0].data = (uintptr_t)&req;
+	_Static_assert(sizeof(req) <= sizeof(cmd.attrs[0].data), "rxe ucontext req must be inline");
+	memcpy(&cmd.attrs[0].data, &req, sizeof(req));
 	cmd.hdr.num_attrs = 1;
 	cmd.hdr.length = sizeof(cmd.hdr) + sizeof(cmd.attrs[0]);
 
