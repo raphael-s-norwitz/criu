@@ -106,7 +106,11 @@ grep -E '^READY ' "$LOG" || true
 #
 mkdir -p "$DUMPDIR"
 echo "criu dump -t $HOLDER_PID -D $DUMPDIR"
-"$CRIU" dump -t "$HOLDER_PID" -D "$DUMPDIR" -v4 -o dump.log
+"$CRIU" dump -t "$HOLDER_PID" -D "$DUMPDIR" -v4 -o dump.log || {
+	echo "FAIL: criu dump" >&2
+	tail -80 "$DUMPDIR/dump.log" >&2 || true
+	exit 1
+}
 
 if kill -0 "$HOLDER_PID" 2>/dev/null; then
 	echo "BUG: holder still alive after dump" >&2
@@ -119,7 +123,13 @@ echo "dump ok; holder gone"
 #
 echo "criu restore -d -D $DUMPDIR"
 "$CRIU" restore -D "$DUMPDIR" -v4 -o restore.log -d \
-	--pidfile "$RESTORED_PIDFILE"
+	--pidfile "$RESTORED_PIDFILE" || {
+	echo "FAIL: criu restore" >&2
+	grep -aE 'Error|error|uverbs|rdma|async' "$DUMPDIR/restore.log" | tail -60 >&2 || true
+	echo "--- restore log tail ---" >&2
+	tail -40 "$DUMPDIR/restore.log" >&2 || true
+	exit 1
+}
 RESTORED_PID="$(cat "$RESTORED_PIDFILE")"
 echo "restored pid=$RESTORED_PID"
 
