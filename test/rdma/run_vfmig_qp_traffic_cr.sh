@@ -31,6 +31,11 @@
 #             with mlx5e resumed and the fence down.
 #   noeth     CRIU_VFMIG_NO_ETH_SUSPEND=1 criu dump --leave-running: fence
 #             raised without the suspend, lifted, source QP passes traffic.
+#   rnrheld   the holder leaves one SEND held by RNR NAKs (no receive
+#             posted). criu dump --leave-running must refuse it, naming
+#             the QP, with no SAVE; the tasks keep running, the held send
+#             completes once its receive is posted, and the retried dump
+#             succeeds with the source QP passing traffic.
 #
 # Hardware-only; needs >= max(SRC_VF,DST_VF)+1 VFs and a PF netdev (for the
 # VF admin MAC). Self-skips to PASS when a precondition is missing; set
@@ -69,7 +74,7 @@ IOVA_BITS="${IOVA_BITS:-0}"
 DEV_DIR="/dev/mlx5_vfmig"
 SRC_VF="${SRC_VF:-0}"
 DST_VF="${DST_VF:-1}"
-MODES="${MODES:-migrate leaverun faildump postdump noeth}"
+MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld}"
 IP="${IP:-192.168.250.10}"
 MAC="${MAC:-02:00:00:fa:00:10}"
 WANT_HW="${VFMIG_CR_HW:-auto}"
@@ -236,7 +241,7 @@ command -v systemd-run >/dev/null 2>&1 || need_hw "systemd-run not found"
 PF_NET="$(ls "$PF_DEV/net" 2>/dev/null | head -1)"
 [[ -n "$PF_NET" ]] || need_hw "PF $PF has no netdev (needed to set the VF admin MAC)"
 for m in $MODES; do
-	case "$m" in migrate|leaverun|faildump|postdump|noeth) ;; *) die "unknown mode '$m'" ;; esac
+	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld) ;; *) die "unknown mode '$m'" ;; esac
 done
 
 note "PF=$PF ($PF_NET) SRC_VF=$SRC_VF DST_VF=$DST_VF numvfs=$NUMVFS IP=$IP MAC=$MAC"
@@ -288,7 +293,7 @@ start_source() {
 	note "source vf_id=$SRC_VF bdf=$SRC_BDF ib=$SRC_IB net=$SRC_NET gid_index=$IDX"
 
 	systemd-run --scope --quiet --unit="vfmig-qptraffic-$$-$MODE" \
-		bash -c "exec </dev/null >'$W/holder.log' 2>&1; exec '$HOLDER' '$SRC_IB' '$STATUS' '$IDX'" &
+		bash -c "exec </dev/null >'$W/holder.log' 2>&1; exec '$HOLDER' '$SRC_IB' '$STATUS' '$IDX' $HOLDER_EXTRA" &
 	disown "$!" 2>/dev/null || true
 	for _ in $(seq 1 100); do
 		st="$(cat "$STATUS" 2>/dev/null)"
@@ -296,7 +301,7 @@ start_source() {
 		sleep 0.1
 	done
 	[[ "$st" == READY ]] || { cat "$W/holder.log" >&2; fail "holder: ${st:-no status}"; }
-	HOLDER_PID="$(pgrep -fx "$HOLDER $SRC_IB $STATUS $IDX" | head -1)"
+	HOLDER_PID="$(pgrep -fx "$HOLDER $SRC_IB $STATUS $IDX${HOLDER_EXTRA:+ $HOLDER_EXTRA}" | head -1)"
 	[[ -n "$HOLDER_PID" ]] || fail "holder pid not found"
 	note "holder pid=$HOLDER_PID: $(cat "$W/holder.log")"
 }
@@ -369,6 +374,8 @@ run_mode() {
 	HOLDER_PID=""
 	RESTORED_PID=""
 	DUMP_ENV=()
+	HOLDER_EXTRA=""
+	[[ "$MODE" == rnrheld ]] && HOLDER_EXTRA=rnr-held
 	mkdir -p "$IMG"
 
 	sect "[$MODE] source"
@@ -410,6 +417,22 @@ run_mode() {
 		grep -qaE 'Post dump script passed with [1-9][0-9]*' "$IMG/dump.log" \
 			|| { grep -aE 'Script .* exited|Post dump' "$IMG/dump.log" >&2; fail "post-dump script did not fail the dump"; }
 		expect_raised ", mlx5e suspended"
+		expect_saved
+		expect_source_back 1
+		;;
+	rnrheld)
+		dump 1 --leave-running
+		out="$(grep -aoE 'dump-qp: .* a send is held by RNR NAKs \([^)]*\)' "$IMG/dump.log")" \
+			|| { tail -40 "$IMG/dump.log" >&2; fail "dump did not refuse the RNR-held send"; }
+		note "refused: $out"
+		grep -qaE 'vfmig: captured|vfmig SAVE:' "$IMG/dump.log" && fail "SAVE ran on a refused dump"
+		kill -0 "$HOLDER_PID" 2>/dev/null || fail "source holder did not keep running"
+		out="$(holder_ask USR1 "$HOLDER_PID")"
+		note "held send after its receive is posted: $out"
+		[[ "$out" == OK ]] || fail "held send: $out"
+		IMG="$W/img.retry"
+		mkdir -p "$IMG"
+		dump 0 --leave-running
 		expect_saved
 		expect_source_back 1
 		;;

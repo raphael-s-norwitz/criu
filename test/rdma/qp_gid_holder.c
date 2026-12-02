@@ -4,21 +4,26 @@
  *
  * Self-loop RC QP holder for run_vfmig_qp_traffic_cr.sh.
  *
- *   qp_gid_holder <ibdev> <status_path> <sgid_index>
+ *   qp_gid_holder <ibdev> <status_path> <sgid_index> [rnr-held]
  *
  * Creates a PD, CQ and RC QP, connects the QP to itself through GID
  * <sgid_index> on port 1, and exchanges one zero-length SEND with itself
- * (no MR needed). Writes "READY" once that worked, then waits:
+ * (no MR needed). With "rnr-held" it then posts one more SEND with no
+ * receive for it, which RNR NAKs hold until SIGUSR1 posts one; the RNR
+ * timer is the longest, 491 ms, so the held send sits rewound between
+ * retries. Writes "READY" once that worked, then waits:
  *
  *   SIGUSR2  write "STATE <n>" (ibv_query_qp), touching nothing else
- *   SIGUSR1  check the QP is still RTS, exchange another zero-length
- *            SEND, then write "OK" or "FAIL: ..."
+ *   SIGUSR1  check the QP is still RTS, then post the held send's receive
+ *            and wait for both, or exchange another zero-length SEND;
+ *            write "OK" or "FAIL: ..."
  *   SIGTERM  exit
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +38,7 @@ static struct ibv_cq *cq;
 static struct ibv_qp *qp;
 static const char *status_path;
 static volatile sig_atomic_t want_state, want_check, terminate;
+static int rnr_held;
 
 static void status(const char *fmt, ...)
 {
@@ -70,7 +76,7 @@ static int connect_self(int sgid_index)
 	a.path_mtu = IBV_MTU_1024;
 	a.dest_qp_num = qp->qp_num;
 	a.max_dest_rd_atomic = 1;
-	a.min_rnr_timer = 12;
+	a.min_rnr_timer = rnr_held ? 31 : 12;
 	a.ah_attr.is_global = 1;
 	a.ah_attr.grh.dgid = gid;
 	a.ah_attr.grh.sgid_index = sgid_index;
@@ -104,8 +110,12 @@ static int qp_state(void)
 	return a.qp_state;
 }
 
-/* Zero-length SEND to ourselves; both completions must succeed. */
-static int exchange(char *msg, size_t len)
+/*
+ * Zero-length SEND to ourselves; both completions must succeed. Posting
+ * only the SEND returns at once and leaves it held by RNR NAKs; posting
+ * only the receive then releases it.
+ */
+static int post(bool recv, bool send, char *msg, size_t len)
 {
 	struct ibv_recv_wr rwr = { .wr_id = 1 }, *brw;
 	struct ibv_send_wr swr = { .wr_id = 2, .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED }, *bsw;
@@ -113,10 +123,12 @@ static int exchange(char *msg, size_t len)
 	struct timespec t0, t;
 	int got = 0, n, i;
 
-	if (ibv_post_recv(qp, &rwr, &brw))
+	if (recv && ibv_post_recv(qp, &rwr, &brw))
 		return snprintf(msg, len, "FAIL: post_recv: %s", strerror(errno)), -1;
-	if (ibv_post_send(qp, &swr, &bsw))
+	if (send && ibv_post_send(qp, &swr, &bsw))
 		return snprintf(msg, len, "FAIL: post_send: %s", strerror(errno)), -1;
+	if (!recv)
+		return 0;
 
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (got < 2) {
@@ -134,6 +146,11 @@ static int exchange(char *msg, size_t len)
 					ibv_wc_status_str(wc[i].status)),
 			       -1;
 	return 0;
+}
+
+static int exchange(char *msg, size_t len)
+{
+	return post(true, true, msg, len);
 }
 
 static void on_sig(int sig)
@@ -154,8 +171,10 @@ int main(int argc, char **argv)
 	char msg[160];
 	int i, n, st;
 
-	if (argc != 4)
-		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index>\n", argv[0]), 2;
+	if (argc == 5 && !strcmp(argv[4], "rnr-held"))
+		rnr_held = 1;
+	else if (argc != 4)
+		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index> [rnr-held]\n", argv[0]), 2;
 	status_path = argv[2];
 
 	list = ibv_get_device_list(&n);
@@ -181,6 +200,11 @@ int main(int argc, char **argv)
 		return 2;
 	if (exchange(msg, sizeof(msg))) {
 		fprintf(stderr, "pre-dump exchange: %s\n", msg);
+		status("%s (before dump)", msg);
+		return 2;
+	}
+	if (rnr_held && post(false, true, msg, sizeof(msg))) {
+		fprintf(stderr, "held send: %s\n", msg);
 		status("%s (before dump)", msg);
 		return 2;
 	}
@@ -215,10 +239,11 @@ int main(int argc, char **argv)
 			st = qp_state();
 			if (st != IBV_QPS_RTS)
 				status("FAIL: QP state %d, want RTS (%d)", st, IBV_QPS_RTS);
-			else if (exchange(msg, sizeof(msg)))
+			else if (post(true, !rnr_held, msg, sizeof(msg)))
 				status("%s", msg);
 			else
 				status("OK");
+			rnr_held = 0;
 		}
 		if (!terminate && !want_state && !want_check)
 			sigsuspend(&wait);
