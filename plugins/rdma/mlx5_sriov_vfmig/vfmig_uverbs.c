@@ -43,6 +43,8 @@ _Static_assert(sizeof(struct mlx5_ib_vfmig_ucontext_meta_local) == 40,
 	       "mlx5_ib_vfmig_ucontext_meta_local must be 40 bytes (kernel UAPI)");
 _Static_assert(sizeof(struct mlx5_ib_vfmig_dyn_uar_record_local) == 24,
 	       "mlx5_ib_vfmig_dyn_uar_record_local must be 24 bytes (kernel UAPI)");
+_Static_assert(sizeof(struct mlx5_ib_vfmig_qp_sq_state_local) == 16,
+	       "mlx5_ib_vfmig_qp_sq_state_local must be 16 bytes (kernel UAPI)");
 _Static_assert(sizeof(struct mlx5_ib_restore_pd_req_local) == 16,
 	       "mlx5_ib_restore_pd_req_local must be 16 bytes (kernel UAPI)");
 
@@ -417,20 +419,21 @@ int vfmig_query_qp(int fd, uint32_t qp_handle, struct mlx5_ib_restore_qp_req_loc
 }
 
 /*
- * VFMIG_QUERY_QP for RESP_SQ_PSN alone. The method's other outputs are
- * mandatory, so they are requested into scratch space. RESP_SQ_PSN is sent
- * as mandatory too: a kernel without it then fails the call with
- * -EPROTONOSUPPORT instead of ignoring the attribute and leaving @psn_out
- * zeroed.
+ * VFMIG_QUERY_QP for RESP_SQ_PSN and RESP_SQ_STATE, which the kernel fills
+ * from one firmware QUERY_QP. The method's other outputs are mandatory, so
+ * they are requested into scratch space. Both are sent as mandatory too: a
+ * kernel without them then fails the call with -EPROTONOSUPPORT instead of
+ * ignoring the attributes and leaving the outputs zeroed.
  */
-int vfmig_query_qp_sq_psn(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq_psn_local *psn_out)
+int vfmig_query_qp_sq(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq_psn_local *psn_out,
+		      struct mlx5_ib_vfmig_qp_sq_state_local *state_out)
 {
 	struct mlx5_ib_restore_qp_req_local blob;
 	uint32_t create_flags;
 	uint64_t user_handle;
 	struct {
 		struct ib_uverbs_ioctl_hdr hdr;
-		struct ib_uverbs_attr attrs[5];
+		struct ib_uverbs_attr attrs[6];
 	} cmd = {};
 	struct {
 		uint16_t id;
@@ -441,6 +444,7 @@ int vfmig_query_qp_sq_psn(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq
 		{ MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_USER_HANDLE_LOCAL, sizeof(user_handle), &user_handle },
 		{ MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_CREATE_FLAGS_LOCAL, sizeof(create_flags), &create_flags },
 		{ MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_PSN_LOCAL, sizeof(*psn_out), psn_out },
+		{ MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_STATE_LOCAL, sizeof(*state_out), state_out },
 	};
 	unsigned int n = 0;
 

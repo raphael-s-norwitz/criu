@@ -152,7 +152,8 @@
 /*
  * Optional RESP_SQ_PSN: the QP's requester PSNs from its live QPC. Nothing
  * the QP sent is outstanding when last_acked_psn == next_send_psn - 1,
- * modulo 2^24 (a READ counts once its responses have arrived).
+ * modulo 2^24 (a READ counts once its responses have arrived), unless a
+ * send is held by RNR NAKs (see RESP_SQ_STATE).
  */
 #define MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_PSN_LOCAL \
 	((1u << UVERBS_ID_NS_SHIFT_LOCAL) + 4)
@@ -160,6 +161,27 @@
 struct mlx5_ib_vfmig_qp_sq_psn_local {
 	uint32_t next_send_psn;
 	uint32_t last_acked_psn;
+};
+
+/*
+ * Optional RESP_SQ_STATE: the rest of the requester state, from the same
+ * firmware QUERY_QP as RESP_SQ_PSN. An RNR NAK rewinds next_send_psn, so
+ * the PSNs cannot tell a send held by RNR NAKs from an idle QP; such a
+ * send leaves hw_sq_wqebb_counter behind sw_sq_wqebb_counter. The
+ * counters wrap at 2^16; compare them only for equality.
+ */
+#define MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_STATE_LOCAL \
+	((1u << UVERBS_ID_NS_SHIFT_LOCAL) + 5)
+
+struct mlx5_ib_vfmig_qp_sq_state_local {
+	uint32_t ssn;
+	uint16_t hw_sq_wqebb_counter;
+	uint16_t sw_sq_wqebb_counter;
+	uint8_t retry_count;
+	uint8_t cur_retry_count;
+	uint8_t rnr_retry;
+	uint8_t cur_rnr_retry;
+	uint32_t reserved;
 };
 
 /*

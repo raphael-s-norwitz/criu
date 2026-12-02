@@ -437,12 +437,20 @@ static double vfmig_now(void)
  * again, and the walk unbinds DMA-BUF MRs. It must also come before the
  * VF's fence, which would drop the ACKs.
  *
+ * An RNR NAK rewinds next_send_psn, so a send held by RNR NAKs passes the
+ * PSN check; it shows instead as hw_sq_wqebb_counter != sw_sq_wqebb_counter.
+ * Such a QP fails the dump rather than being waited for: its responder may
+ * be frozen in this same dump, and the send would never drain. Restored, it
+ * would reach ERR on the destination with no completion and no event.
+ *
  * Only RC QPs in RTS or SQD have anything to wait for. A kernel without
- * VFMIG_QUERY_QP's RESP_SQ_PSN cannot say; the QP is dumped without waiting.
+ * VFMIG_QUERY_QP's RESP_SQ_PSN and RESP_SQ_STATE cannot say; the QP is
+ * dumped without waiting.
  */
 static int vfmig_wait_qp_acked(const char *ibdev, int lfd, uint32_t ufile_handle, const RdmaQpAttrs *qp_attrs)
 {
 	enum { IB_QPT_RC_LOCAL = 2, IB_QPS_RTS_LOCAL = 3, IB_QPS_SQD_LOCAL = 4 };
+	struct mlx5_ib_vfmig_qp_sq_state_local state;
 	struct mlx5_ib_vfmig_qp_sq_psn_local psn;
 	double start = vfmig_now(), next_report = start + 5;
 	unsigned int outstanding, first_outstanding = 0, polls = 0, sleep_us = 100;
@@ -457,16 +465,16 @@ static int vfmig_wait_qp_acked(const char *ibdev, int lfd, uint32_t ufile_handle
 	}
 
 	for (;;) {
-		rc = vfmig_query_qp_sq_psn(lfd, ufile_handle, &psn);
+		rc = vfmig_query_qp_sq(lfd, ufile_handle, &psn, &state);
 		if (rc == -EPROTONOSUPPORT) {
-			pr_warn("vfmig: dump-qp: ibdev=%s handle=%u: kernel reports no SQ PSNs; "
+			pr_warn("vfmig: dump-qp: ibdev=%s handle=%u: kernel reports no SQ PSNs and state; "
 				"not waiting for outstanding sends\n",
 				ibdev, ufile_handle);
 			return 0;
 		}
 		if (rc) {
-			pr_err("vfmig: dump-qp: QUERY_QP(ibdev=%s handle=%u) for SQ PSNs failed: %d (%s)\n", ibdev,
-			       ufile_handle, rc, strerror(-rc));
+			pr_err("vfmig: dump-qp: QUERY_QP(ibdev=%s handle=%u) for SQ PSNs and state failed: %d (%s)\n",
+			       ibdev, ufile_handle, rc, strerror(-rc));
 			return rc;
 		}
 		outstanding = (psn.next_send_psn - 1 - psn.last_acked_psn) & 0xffffff;
@@ -490,6 +498,14 @@ static int vfmig_wait_qp_acked(const char *ibdev, int lfd, uint32_t ufile_handle
 		usleep(sleep_us);
 		if (sleep_us < 10000)
 			sleep_us *= 2;
+	}
+
+	if (state.hw_sq_wqebb_counter != state.sw_sq_wqebb_counter) {
+		pr_err("vfmig: dump-qp: ibdev=%s handle=%u: a send is held by RNR NAKs (hw_sq_wqebb_counter=%#x "
+		       "sw_sq_wqebb_counter=%#x, next_send_psn=%#x); its peer has no receive posted. "
+		       "Refusing to dump; retry once the peer posts one\n",
+		       ibdev, ufile_handle, state.hw_sq_wqebb_counter, state.sw_sq_wqebb_counter, psn.next_send_psn);
+		return -EAGAIN;
 	}
 
 	pr_info("vfmig: dump-qp: ibdev=%s handle=%u: %u PSNs outstanding at first check, all acknowledged "
