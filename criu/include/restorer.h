@@ -232,9 +232,13 @@ struct rst_rdma_mr {
  * same way as struct rst_rdma_mr::cmd_fd); the pie closes it after the
  * ioctl. The driver-private UHW_IN is packed master-side by the owning
  * plugin's RDMA_RESTORE_UOBJ_CQ_UHW_PACK hook and carried inline.
+ * @async_fd is a high-fd dup of the CQ's restored async event file,
+ * which the pie closes too; the counters restart where the dump read
+ * them.
  */
 struct rst_rdma_cq {
 	int cmd_fd;
+	int async_fd;
 	u32 ufile_id; /* diagnostics only */
 	u32 kernel_driver_id;
 	u32 target_handle;
@@ -242,6 +246,8 @@ struct rst_rdma_cq {
 	u32 comp_vector;
 	u32 flags;
 	u64 user_handle;
+	u32 async_events_reported;
+	u32 comp_events_reported;
 	u32 uhw_in_len; /* 0 -> no UHW_IN attr */
 	u8 uhw_in_buf[RST_RDMA_CQ_UHW_IN_MAX];
 };
@@ -273,9 +279,7 @@ struct rst_rdma_cq {
  * driver-private UHW_IN is packed master-side by the owning plugin's
  * RDMA_RESTORE_UOBJ_QP_UHW_PACK hook and carried inline. @expected_qpn
  * (when @has_expected_qpn) is verified against the kernel's RESP_QPN.
- * @async_fd is a high-fd dup of the QP's restored async event file,
- * which the pie closes too; @async_events_reported restarts where the
- * dump read it.
+ * @async_fd and @async_events_reported as in struct rst_rdma_cq.
  */
 struct rst_rdma_qp {
 	int cmd_fd;

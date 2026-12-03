@@ -110,10 +110,9 @@
  * include/uapi/rdma/ib_user_ioctl_cmds.h). Same numeric-copy rationale
  * as the RESTORE_PD block above: the kernel matches by integer, so this
  * is enough to drive a kernel that has the support; a too-old kernel
- * returns -EOPNOTSUPP for the unknown method. The COMP_CHANNEL / EVENT_FD
- * attrs are intentionally omitted -- v0 rejects completion channels at
- * dump time (see rdma_refuse_unrestorable_uobjs) and lets the kernel
- * default the async file, so core never emits them.
+ * returns -EOPNOTSUPP for the unknown method. The COMP_CHANNEL attr is
+ * intentionally omitted -- v0 rejects completion channels at dump time
+ * (see rdma_refuse_unrestorable_uobjs), so core never emits it.
  */
 #ifndef UVERBS_METHOD_RESTORE_CQ
 #define UVERBS_METHOD_RESTORE_CQ 2
@@ -133,8 +132,17 @@
 #ifndef UVERBS_ATTR_RESTORE_CQ_FLAGS
 #define UVERBS_ATTR_RESTORE_CQ_FLAGS 4
 #endif
+#ifndef UVERBS_ATTR_RESTORE_CQ_EVENT_FD
+#define UVERBS_ATTR_RESTORE_CQ_EVENT_FD 6
+#endif
 #ifndef UVERBS_ATTR_RESTORE_CQ_RESP_CQE
 #define UVERBS_ATTR_RESTORE_CQ_RESP_CQE 7
+#endif
+#ifndef UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_REPORTED
+#define UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_REPORTED 8
+#endif
+#ifndef UVERBS_ATTR_RESTORE_CQ_ASYNC_EVENTS_REPORTED
+#define UVERBS_ATTR_RESTORE_CQ_ASYNC_EVENTS_REPORTED 9
 #endif
 
 /*
@@ -505,58 +513,79 @@ static int uobj_restore_pd(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobj
 }
 
 /*
- * A QP's event state from the image, with the fd criu holds for the
- * async event file it names. Every RESTORE_QP passes EVENT_FD, so no
- * object falls back on whatever default the context has.
+ * A CQ's or QP's event state from the image, with the fd criu holds for
+ * the async event file it names. Every RESTORE_CQ and RESTORE_QP passes
+ * EVENT_FD, so no object falls back on whatever default the context has.
  */
 struct uobj_events {
 	int async_fd;
 	uint32_t async_events_reported;
+	uint32_t comp_events_reported;
 };
 
 static int uobj_resolve_events(const RdmaUobjEntry *e, struct uobj_events *ev)
 {
+	bool is_cq = e->type == R3_UOBJ_TYPE__R3UT_CQ;
+	const RdmaCqAttrs *cq = e->cq;
 	const RdmaQpAttrs *qp = e->qp;
 	uint32_t async_file_id;
 
 	memset(ev, 0, sizeof(*ev));
 	ev->async_fd = -1;
-	if (!qp || !qp->has_async_file_id || !qp->has_async_events_reported)
-		goto missing;
-	async_file_id = qp->async_file_id;
-	ev->async_events_reported = qp->async_events_reported;
+	if (is_cq) {
+		if (!cq || !cq->has_async_file_id || !cq->has_async_events_reported || !cq->has_comp_events_reported)
+			goto missing;
+		async_file_id = cq->async_file_id;
+		ev->async_events_reported = cq->async_events_reported;
+		ev->comp_events_reported = cq->comp_events_reported;
+	} else {
+		if (!qp || !qp->has_async_file_id || !qp->has_async_events_reported)
+			goto missing;
+		async_file_id = qp->async_file_id;
+		ev->async_events_reported = qp->async_events_reported;
+	}
 
 	ev->async_fd = rdma_restored_event_file_fd(e->ufile_id, async_file_id, false);
 	if (ev->async_fd < 0) {
-		pr_err("uobj DAG: QP handle=%u names that event file\n", e->ufile_handle);
+		pr_err("uobj DAG: %s handle=%u names that event file\n", is_cq ? "CQ" : "QP", e->ufile_handle);
 		return -1;
 	}
 	return 0;
 missing:
-	pr_err("uobj DAG: QP handle=%u: image lacks its event state; re-dump with current criu\n", e->ufile_handle);
+	pr_err("uobj DAG: %s handle=%u: image lacks its event state; re-dump with current criu\n", is_cq ? "CQ" : "QP",
+	       e->ufile_handle);
 	return -1;
 }
 
 /*
- * Append @ev's RESTORE_QP attributes to @attrs at *@n. All are
- * MANDATORY, so a kernel that cannot bind them fails the verb rather
- * than leave the object on the wrong file.
+ * Append @ev's RESTORE_CQ (@is_cq) or RESTORE_QP attributes to @attrs at
+ * *@n. All are MANDATORY, so a kernel that cannot bind them fails the
+ * verb rather than leave the object on the wrong file.
  */
-static void uobj_add_event_attrs(struct ib_uverbs_attr *attrs, unsigned int *n, const struct uobj_events *ev)
+static void uobj_add_event_attrs(struct ib_uverbs_attr *attrs, unsigned int *n, bool is_cq,
+				 const struct uobj_events *ev)
 {
 	struct ib_uverbs_attr *a = attrs + *n;
 
 	/* FD attrs: the fd rides in data, len 0. */
-	a->attr_id = UVERBS_ATTR_RESTORE_QP_EVENT_FD;
+	a->attr_id = is_cq ? UVERBS_ATTR_RESTORE_CQ_EVENT_FD : UVERBS_ATTR_RESTORE_QP_EVENT_FD;
 	a->flags = UVERBS_ATTR_F_MANDATORY;
 	a->data = ev->async_fd;
 	a++;
 
-	a->attr_id = UVERBS_ATTR_RESTORE_QP_ASYNC_EVENTS_REPORTED;
+	a->attr_id = is_cq ? UVERBS_ATTR_RESTORE_CQ_ASYNC_EVENTS_REPORTED : UVERBS_ATTR_RESTORE_QP_ASYNC_EVENTS_REPORTED;
 	a->len = sizeof(uint32_t);
 	a->flags = UVERBS_ATTR_F_MANDATORY;
 	a->data = ev->async_events_reported;
 	a++;
+
+	if (is_cq) {
+		a->attr_id = UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_REPORTED;
+		a->len = sizeof(uint32_t);
+		a->flags = UVERBS_ATTR_F_MANDATORY;
+		a->data = ev->comp_events_reported;
+		a++;
+	}
 	*n = a - attrs;
 }
 
@@ -594,8 +623,9 @@ static int uobj_dup_events_for_pie(struct uobj_events *ev, uint32_t handle)
  * current->mm (mlx5) will instead defer to the pie in a later milestone.
  *
  * user_handle is the source CQ's, from CHECKPOINT_QUERY_EVENTS: the CQ's
- * async events now reach the process's own async event file, and
- * rdma-core dereferences the tag they carry.
+ * events carry it, and rdma-core dereferences it. The CQ goes back on
+ * its own async event file, with its counters (see
+ * uobj_add_event_attrs).
  *
  * Returns 0 on success, -errno on ioctl failure (a too-old kernel
  * returns -EOPNOTSUPP for the unknown UVERBS_OBJECT_RESTORE), or the
@@ -605,10 +635,11 @@ static int rdma_send_restore_cq(int cmd_fd, uint32_t criu_driver, uint32_t kerne
 {
 	struct {
 		struct ib_uverbs_ioctl_hdr hdr;
-		struct ib_uverbs_attr attrs[7];
+		struct ib_uverbs_attr attrs[13];
 	} cmd = {};
 	struct rdma_uhw_spec uhw = {};
 	const RdmaCqAttrs *attrs = e->cq;
+	struct uobj_events ev;
 	uint32_t cqe = 0, comp_vector = 0, flags = 0, resp_cqe = 0;
 	uint64_t user_handle;
 	void *uhw_out_actual = NULL;
@@ -627,6 +658,8 @@ static int rdma_send_restore_cq(int cmd_fd, uint32_t criu_driver, uint32_t kerne
 		comp_vector = attrs->comp_vector;
 	if (attrs->has_flags)
 		flags = attrs->flags;
+	if (uobj_resolve_events(e, &ev))
+		return -EINVAL;
 
 	rc = rdma_dispatch_restore_cq_uhw_pack(criu_driver, e, &uhw);
 	if (rc)
@@ -682,6 +715,8 @@ static int rdma_send_restore_cq(int cmd_fd, uint32_t criu_driver, uint32_t kerne
 	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
 	cmd.attrs[n].data = (uintptr_t)&resp_cqe;
 	n++;
+
+	uobj_add_event_attrs(cmd.attrs, &n, true, &ev);
 
 	if (uhw.out_len) {
 		cmd.attrs[n].attr_id = UVERBS_ATTR_UHW_OUT;
@@ -914,7 +949,7 @@ static int rdma_send_restore_qp(int cmd_fd, uint32_t criu_driver, uint32_t kerne
 	cmd.attrs[n].data = (uintptr_t)&resp_qpn;
 	n++;
 
-	uobj_add_event_attrs(cmd.attrs, &n, &ev);
+	uobj_add_event_attrs(cmd.attrs, &n, false, &ev);
 
 	if (uhw.out_len) {
 		cmd.attrs[n].attr_id = UVERBS_ATTR_UHW_OUT;
@@ -1295,6 +1330,7 @@ struct rdma_pending_cq {
 	uint32_t flags;
 	uint64_t user_handle;
 	int cmd_fd_dup;
+	struct uobj_events ev; /* fds are dups for the pie */
 	uint32_t uhw_in_len; /* 0 -> UHW-less RESTORE_CQ */
 	uint8_t uhw_in_buf[RST_RDMA_CQ_UHW_IN_MAX];
 	struct list_head link;
@@ -1320,6 +1356,7 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	uint32_t uhw_in_len = 0;
 	uint32_t cqe = 0, comp_vector = 0, flags = 0;
 	struct rdma_pending_cq *p;
+	struct uobj_events ev;
 	int dup_fd;
 
 	if (!e->has_ufile_handle) {
@@ -1345,6 +1382,8 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 		comp_vector = attrs->comp_vector;
 	if (attrs->has_flags)
 		flags = attrs->flags;
+	if (uobj_resolve_events(e, &ev))
+		return -1;
 
 	/*
 	 * Reshape the driver-private UHW_IN here, master-side, while the
@@ -1389,10 +1428,15 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 		pr_err("uobj DAG: CQ handle=%u: F_DUPFD_CLOEXEC of cdev fd for pie failed: %m\n", e->ufile_handle);
 		return -1;
 	}
+	if (uobj_dup_events_for_pie(&ev, e->ufile_handle)) {
+		close(dup_fd);
+		return -1;
+	}
 
 	p = xzalloc(sizeof(*p));
 	if (!p) {
 		close(dup_fd);
+		close(ev.async_fd);
 		return -1;
 	}
 	p->ufile_id = ufile_id;
@@ -1403,6 +1447,7 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	p->flags = flags;
 	p->user_handle = attrs->user_handle;
 	p->cmd_fd_dup = dup_fd;
+	p->ev = ev;
 	p->uhw_in_len = uhw_in_len;
 	if (uhw_in_len)
 		memcpy(p->uhw_in_buf, uhw_in_buf, uhw_in_len);
@@ -1765,6 +1810,9 @@ int rdma_prepare_rdma_cqs(struct task_restore_args *ta)
 			return -1;
 		}
 		r->cmd_fd = p->cmd_fd_dup;
+		r->async_fd = p->ev.async_fd;
+		r->async_events_reported = p->ev.async_events_reported;
+		r->comp_events_reported = p->ev.comp_events_reported;
 		r->ufile_id = p->ufile_id;
 		r->kernel_driver_id = p->kernel_driver_id;
 		r->target_handle = p->target_handle;

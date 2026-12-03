@@ -1016,7 +1016,10 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 #define UVERBS_ATTR_RESTORE_CQ_USER_HANDLE 2
 #define UVERBS_ATTR_RESTORE_CQ_COMP_VECTOR 3
 #define UVERBS_ATTR_RESTORE_CQ_FLAGS	   4
+#define UVERBS_ATTR_RESTORE_CQ_EVENT_FD	   6
 #define UVERBS_ATTR_RESTORE_CQ_RESP_CQE	   7
+#define UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_REPORTED  8
+#define UVERBS_ATTR_RESTORE_CQ_ASYNC_EVENTS_REPORTED 9
 #endif
 
 /*
@@ -1223,7 +1226,7 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 {
 	struct {
 		struct ib_uverbs_ioctl_hdr hdr;
-		struct ib_uverbs_attr attrs[7];
+		struct ib_uverbs_attr attrs[12];
 	} cmd = {};
 	uint32_t resp_cqe = 0;
 	unsigned int n = 0;
@@ -1271,6 +1274,24 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 	cmd.attrs[n].data = (uintptr_t)&resp_cqe;
 	n++;
 
+	/* The CQ's own event files and counters, as uobj_add_event_attrs() does master-side. */
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_EVENT_FD;
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->async_fd;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_ASYNC_EVENTS_REPORTED;
+	cmd.attrs[n].len = sizeof(uint32_t);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->async_events_reported;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_REPORTED;
+	cmd.attrs[n].len = sizeof(uint32_t);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->comp_events_reported;
+	n++;
+
 	/*
 	 * Driver-private UHW_IN, packed master-side by the owning plugin's
 	 * RDMA_RESTORE_UOBJ_CQ_UHW_PACK hook and carried inline in the pie
@@ -1290,6 +1311,7 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 
 	ret = sys_ioctl(r->cmd_fd, RDMA_VERBS_IOCTL, (unsigned long)&cmd);
 	sys_close(r->cmd_fd);
+	sys_close(r->async_fd);
 	if (ret < 0) {
 		pr_err("RDMA: ufile_id=%x RESTORE_CQ(target_handle=%u, cqe=%u, comp_vector=%u, flags=%x, "
 		       "driver_id=%u) failed: %d\n",
