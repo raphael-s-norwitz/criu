@@ -139,7 +139,7 @@ static void rdma_drop_dumped_ufiles(void)
 }
 
 int rdma_bind_dumped_ufile_id(pid_t pid, const char *ibdev, bool has_ctxn, uint32_t ctxn, uint32_t uvfe_id,
-			      int *holder_fd_no_out)
+			      const struct rdma_dumped_ufile **uf_out)
 {
 	struct rdma_dumped_ufile *uf;
 
@@ -157,8 +157,7 @@ int rdma_bind_dumped_ufile_id(pid_t pid, const char *ibdev, bool has_ctxn, uint3
 			uf->uvfe_id = uvfe_id;
 			uf->has_uvfe_id = true;
 		}
-		if (holder_fd_no_out)
-			*holder_fd_no_out = uf->holder_fd_no;
+		*uf_out = uf;
 		return 0;
 	}
 
@@ -180,12 +179,32 @@ int rdma_bind_dumped_ufile_id(pid_t pid, const char *ibdev, bool has_ctxn, uint3
  * deep-copying the message keeps the nested attrs / plugin_blob lifetime
  * trivial: the caller's stack-local entry can be torn down immediately.
  */
+/* struct ib_uverbs_uobj_events (ib_user_ioctl_verbs.h). */
+struct rdma_uobj_events {
+	uint64_t user_handle;
+	uint32_t async_file_id; /* 0: the object has no async event file */
+	uint32_t comp_channel_id;
+	uint32_t async_events_reported;
+	uint32_t comp_events_reported;
+	uint32_t async_events_queued;
+	uint32_t comp_events_queued;
+};
+_Static_assert(sizeof(struct rdma_uobj_events) == 32, "struct ib_uverbs_uobj_events is 32 bytes");
+
+/*
+ * @ev is a CQ's or QP's event state as rdma_capture_event_state() read
+ * it after the suspend (@has_ev), which emit writes over the packed
+ * entry's.
+ */
 struct rdma_captured_uobj {
 	struct list_head link;
 	const struct rdma_dumped_ufile *uf;
 	void *packed;
 	size_t packed_len;
-	int type; /* R3UobjType, diagnostics only */
+	int type; /* R3UobjType */
+	uint32_t handle;
+	struct rdma_uobj_events ev;
+	bool has_ev;
 };
 
 static LIST_HEAD(rdma_captured_uobjs);
@@ -397,16 +416,39 @@ int rdma_peek_async_events(const struct rdma_dumped_ufile *uf, int async_fd, str
 	return ioctl(uf->holder_uctx_fd, RDMA_VERBS_IOCTL, &cmd) < 0 ? -errno : 0;
 }
 
-struct rdma_uobj_events {
-	uint64_t user_handle;
-	uint32_t async_file_id; /* 0: the object has no async event file */
-	uint32_t comp_channel_id;
-	uint32_t async_events_reported;
-	uint32_t comp_events_reported;
-	uint32_t async_events_queued;
-	uint32_t comp_events_queued;
-};
-_Static_assert(sizeof(struct rdma_uobj_events) == 32, "struct ib_uverbs_uobj_events is 32 bytes");
+#ifndef UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC
+#define UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC 5
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_QUERY_DEFAULT_ASYNC_ID
+#define UVERBS_ATTR_CHECKPOINT_QUERY_DEFAULT_ASYNC_ID 0
+#endif
+
+/*
+ * CHECKPOINT_QUERY_DEFAULT_ASYNC on @uf's context: the event_file_id of
+ * its default async event file, 0 if it has none. Returns 0 or -errno.
+ */
+static int rdma_query_default_async(const struct rdma_dumped_ufile *uf, uint32_t *id)
+{
+	struct {
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[1];
+	} cmd = {};
+
+	*id = 0;
+	cmd.hdr.object_id = RDMA_UVERBS_OBJECT_RESTORE;
+	cmd.hdr.method_id = UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC;
+	cmd.hdr.driver_id = uf->kernel_driver_id;
+
+	cmd.attrs[0].attr_id = UVERBS_ATTR_CHECKPOINT_QUERY_DEFAULT_ASYNC_ID;
+	cmd.attrs[0].len = sizeof(*id);
+	cmd.attrs[0].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[0].data = (uintptr_t)id;
+
+	cmd.hdr.num_attrs = 1;
+	cmd.hdr.length = sizeof(cmd.hdr) + sizeof(cmd.attrs[0]);
+
+	return ioctl(uf->holder_uctx_fd, RDMA_VERBS_IOCTL, &cmd) < 0 ? -errno : 0;
+}
 
 /*
  * CHECKPOINT_QUERY_EVENTS on @cmd_fd (a dup sharing the dumpee's
@@ -467,6 +509,25 @@ static int uobj_capture_events(const struct rdma_dumped_ufile *uf, const char *w
 		return -1;
 	}
 	return 0;
+}
+
+static void uobj_cq_set_events(RdmaCqAttrs *a, const struct rdma_uobj_events *ev)
+{
+	a->has_user_handle = a->has_async_file_id = a->has_comp_channel_id = true;
+	a->has_async_events_reported = a->has_comp_events_reported = a->has_comp_events_queued = true;
+	a->user_handle = ev->user_handle;
+	a->async_file_id = ev->async_file_id;
+	a->comp_channel_id = ev->comp_channel_id;
+	a->async_events_reported = ev->async_events_reported;
+	a->comp_events_reported = ev->comp_events_reported;
+	a->comp_events_queued = ev->comp_events_queued;
+}
+
+static void uobj_qp_set_events(RdmaQpAttrs *a, const struct rdma_uobj_events *ev)
+{
+	a->has_async_file_id = a->has_async_events_reported = true;
+	a->async_file_id = ev->async_file_id;
+	a->async_events_reported = ev->async_events_reported;
 }
 
 /*
@@ -842,6 +903,7 @@ static int uobj_emit(struct uobj_walk_ctx *w, const struct rdma_dumped_ufile *uf
 	c->packed = buf;
 	c->packed_len = len;
 	c->type = e->type;
+	c->handle = e->ufile_handle;
 	INIT_LIST_HEAD(&c->link);
 	list_add_tail(&c->link, &rdma_captured_uobjs);
 	return 0;
@@ -1194,10 +1256,10 @@ static int uobj_cq_cb(const struct rdma_nl_res_entry *e, void *arg)
 	attrs.cqe_count = e->cq.cqe;
 	pe.cq = &attrs;
 
+	/* Rewritten at emit from the state read after the suspend. */
 	if (uobj_capture_events(uf, "CQ", true, e->ufile_handle, &ev))
 		return (w->err = -1);
-	attrs.has_user_handle = true;
-	attrs.user_handle = ev.user_handle;
+	uobj_cq_set_events(&attrs, &ev);
 
 	/*
 	 * Per-driver CQ payload: the plugin issues its QUERY_CQ on the
@@ -1328,6 +1390,7 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 		attrs.has_port_num = true;
 		attrs.port_num = e->qp.port;
 	}
+	uobj_qp_set_events(&attrs, &ev);
 	pe.qp = &attrs;
 
 	/*
@@ -1580,11 +1643,46 @@ out:
 	return ret;
 }
 
+int rdma_capture_event_state(void)
+{
+	struct rdma_dumped_ufile *uf;
+	struct rdma_captured_uobj *c;
+	int rc;
+
+	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
+		rc = rdma_query_default_async(uf, &uf->default_async_file_id);
+		if (rc) {
+			pr_err("uobj DAG: CHECKPOINT_QUERY_DEFAULT_ASYNC on ibdev=%s ctxn=%u failed: %s\n", uf->ibdev,
+			       uf->ctxn, strerror(-rc));
+			return -1;
+		}
+	}
+
+	list_for_each_entry(c, &rdma_captured_uobjs, link) {
+		bool is_cq = c->type == R3_UOBJ_TYPE__R3UT_CQ;
+		const char *what = is_cq ? "CQ" : "QP";
+
+		if (!is_cq && c->type != R3_UOBJ_TYPE__R3UT_QP)
+			continue;
+		if (uobj_capture_events(c->uf, what, is_cq, c->handle, &c->ev))
+			return -1;
+		c->has_ev = true;
+		pr_info("uobj DAG: %s handle=%u ibdev=%s ctxn=%u events: async_file_id=%u comp_channel_id=%u "
+			"async_reported=%u comp_reported=%u async_queued=%u comp_queued=%u\n",
+			what, c->handle, c->uf->ibdev, c->uf->ctxn, c->ev.async_file_id, c->ev.comp_channel_id,
+			c->ev.async_events_reported, c->ev.comp_events_reported, c->ev.async_events_queued,
+			c->ev.comp_events_queued);
+	}
+	return 0;
+}
+
 /*
  * Emit phase: serialize the captured uobjects to rdma_uobj.img, binding
  * each entry's ufile_id from its ufile's now-assigned uvfe_id (back-
- * filled by dump_uverbsfile() during file collection). Order-insensitive,
- * runs after the memory snapshot. Drains the capture + ufile lists.
+ * filled by dump_uverbsfile() during file collection), and each CQ's
+ * and QP's event state from rdma_capture_event_state(). Order-
+ * insensitive, runs after the memory snapshot and before SAVE. Drains
+ * the capture + ufile lists.
  */
 int rdma_emit_uobj_dag(void)
 {
@@ -1614,6 +1712,10 @@ int rdma_emit_uobj_dag(void)
 		}
 		/* Late-bind the ufile id now that file collection has run. */
 		e->ufile_id = c->uf->uvfe_id;
+		if (c->has_ev && e->cq)
+			uobj_cq_set_events(e->cq, &c->ev);
+		if (c->has_ev && e->qp)
+			uobj_qp_set_events(e->qp, &c->ev);
 
 		if (pb_write_one(img, e, PB_RDMA_UOBJ) < 0) {
 			pr_err("uobj DAG: pb_write_one(rdma_uobj.img) failed for ufile_id=%#x type=%u\n",

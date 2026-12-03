@@ -48,6 +48,13 @@ message uverbs_file_entry {
 	 */
 	optional uint32		holder_pid	= 7;
 	optional uint32		holder_fd	= 8;
+	/*
+	 * event_file_id of the context's default async event file, from
+	 * CHECKPOINT_QUERY_DEFAULT_ASYNC; 0 when it has none. The default is
+	 * where an object created without an EVENT_FD reports, so restore
+	 * allocates it first.
+	 */
+	optional uint32		default_async_file_id	= 9;
 };
 
 enum uverbs_event_file_kind {

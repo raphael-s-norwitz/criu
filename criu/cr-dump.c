@@ -2130,6 +2130,9 @@ int cr_dump_tasks(pid_t pid)
 	if (rdma_suspend_captured_ibdevs())
 		goto err;
 
+	if (rdma_capture_event_state())
+		goto err;
+
 	if (checkpoint_devices())
 		goto err;
 

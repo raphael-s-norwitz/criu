@@ -182,12 +182,28 @@ message rdma_mr_attrs {
  *                 The tag the CQ's async events carry
  *                 (rdma-core: the struct ibv_cq pointer, which it
  *                 dereferences on ack). Required at restore.
+ *   async_file_id ... comp_events_queued
+ *                 core CHECKPOINT_QUERY_EVENTS, after the ibdev is
+ *                 suspended. Required at restore.
+ *
+ * async_file_id and comp_channel_id are event_file_ids of the context's
+ * event files (uverbs_event_file_entry); comp_channel_id is 0 for a CQ
+ * on no channel. The *_reported counters are the events the process has
+ * read, which the destroy verb returns and rdma-core waits for its acks
+ * to match; restore starts them there. comp_events_queued is how many
+ * completion events for the CQ were queued unread on its channel;
+ * restore queues as many again.
  */
 message rdma_cq_attrs {
 	optional uint32		cqe_count		= 1;
 	optional uint32		comp_vector		= 2;
 	optional uint32		flags			= 3;
 	optional uint64		user_handle		= 4;
+	optional uint32		async_file_id		= 5;
+	optional uint32		comp_channel_id		= 6;
+	optional uint32		async_events_reported	= 7;
+	optional uint32		comp_events_reported	= 8;
+	optional uint32		comp_events_queued	= 9;
 };
 
 /*
@@ -262,6 +278,10 @@ message rdma_qp_attrs {
 	 * so library code that caches the tag survives the round-trip.
 	 */
 	optional uint64		user_handle		= 40;
+
+	/* As rdma_cq_attrs' fields of the same names. Required at restore. */
+	optional uint32		async_file_id		= 41;
+	optional uint32		async_events_reported	= 42;
 };
 
 /* ---------------- top-level per-uobject record ---------------- */

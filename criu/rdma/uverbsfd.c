@@ -732,11 +732,11 @@ static int dump_uverbsfile(int lfd, u32 id, const struct fd_parms *p)
 {
 	UverbsFileEntry uve = UVERBS_FILE_ENTRY__INIT;
 	FileEntry fe = FILE_ENTRY__INIT;
+	const struct rdma_dumped_ufile *uf;
 	struct cr_img *img;
 	const char *claimer = NULL;
 	char ibdev[64];
 	char driver[64];
-	int holder_fd_no = -1;
 	int rcd;
 	int ret = -1;
 
@@ -833,13 +833,16 @@ static int dump_uverbsfile(int lfd, u32 id, const struct fd_parms *p)
 	 * ufile_id. A context with no capture record is a dump bug -- fail
 	 * closed.
 	 *
-	 * Must precede the pb_write_one() below: it also yields the holder
-	 * fd number, which goes into the same entry.
+	 * Must precede the pb_write_one() below: the record also holds the
+	 * holder fd number and the default async file's ID, which go into
+	 * the same entry.
 	 */
-	ret = rdma_bind_dumped_ufile_id(p->pid, ibdev, uve.has_ctxn, uve.ctxn, uve.id, &holder_fd_no);
+	ret = rdma_bind_dumped_ufile_id(p->pid, ibdev, uve.has_ctxn, uve.ctxn, uve.id, &uf);
 	if (ret)
 		goto out;
-	if (holder_fd_no >= 0) {
+	uve.default_async_file_id = uf->default_async_file_id;
+	uve.has_default_async_file_id = true;
+	if (uf->holder_fd_no >= 0) {
 		/*
 		 * Where the restored task will hold this cdev: its pid is
 		 * preserved by criu and setup_and_serve_out() reinstalls the
@@ -850,7 +853,7 @@ static int dump_uverbsfile(int lfd, u32 id, const struct fd_parms *p)
 		 */
 		uve.holder_pid = p->pid;
 		uve.has_holder_pid = true;
-		uve.holder_fd = holder_fd_no;
+		uve.holder_fd = uf->holder_fd_no;
 		uve.has_holder_fd = true;
 	}
 

@@ -144,6 +144,16 @@ int rdma_bind_dmabuf_mrs_late(void);
 int rdma_suspend_captured_ibdevs(void);
 
 /*
+ * Read the event state of every captured CQ and QP, and each context's
+ * default async event file, once the devices are suspended: the tasks
+ * are frozen, so the counters hold still, but events can be queued
+ * until the device stops raising them. Software-only queries, so they
+ * work on a suspended VF. rdma_emit_uobj_dag() writes what this reads.
+ * Returns 0, or -1.
+ */
+int rdma_capture_event_state(void);
+
+/*
  * Drop the dma-buf fds the uobject walk exported, once the device plugins
  * have checkpointed the buffers behind them. The records of the unbound
  * MRs stay, for an abort to rebind them.

@@ -68,6 +68,8 @@ struct rdma_dumped_ufile {
 	int holder_fd_no; /* the fd number @pid held the cdev at */
 	uint32_t async_file_id; /* image id of the context's one async event file */
 	bool has_async_file;
+	/* From CHECKPOINT_QUERY_DEFAULT_ASYNC, after the suspend; 0: none. */
+	uint32_t default_async_file_id;
 	struct list_head link;
 };
 extern struct list_head rdma_dumped_ufiles;
@@ -94,10 +96,11 @@ int rdma_note_dumped_ufile(uint32_t uvfe_id, bool has_ctxn, uint32_t ctxn,
  * @ibdev is part of the key. Returns 0 if the context was found and
  * bound, -1 if no capture record matches (a context the early pass
  * missed is a dump bug -- fail closed). A process holding several fds
- * to the same context binds the first; later fds keep it.
+ * to the same context binds the first; later fds keep it. Returns the
+ * context's record through @uf_out.
  */
 int rdma_bind_dumped_ufile_id(pid_t pid, const char *ibdev, bool has_ctxn, uint32_t ctxn,
-			      uint32_t uvfe_id, int *holder_fd_no_out);
+			      uint32_t uvfe_id, const struct rdma_dumped_ufile **uf_out);
 
 /*
  * Capture phase (criu/rdma/uobj_dump.c). Runs from the early
