@@ -164,12 +164,29 @@ resolve_vf_ibdev() {
 	return 1
 }
 
+# SET_TRACKED needs the VF in a managed DMA-IOMMU domain. On a host booted
+# with iommu=pt a fresh VF lands in an identity domain and SET_TRACKED
+# fails with EOPNOTSUPP; switch the VF's group to DMA while it is still
+# unbound (the kernel only allows the change with no driver attached).
+ensure_dma_domain() {
+	local bdf="$1" type_f="/sys/bus/pci/devices/$1/iommu_group/type" t
+	[[ -e "$type_f" ]] || die "VF $bdf has no iommu_group (IOMMU disabled?)"
+	t="$(cat "$type_f")"
+	case "$t" in
+	DMA|DMA-FQ) return 0 ;;
+	esac
+	echo DMA >"$type_f" 2>/dev/null \
+		|| die "VF $bdf iommu_group type is '$t' and could not be set to DMA (boot without iommu=pt)"
+	note "VF $bdf iommu_group type $t -> $(cat "$type_f")"
+}
+
 # ---- provision the source VF -------------------------------------------
 sect "Tier 2a: provision + bind the source VF"
 SRIOV_TOUCHED=1
 echo 0 >"$SRIOV_NUMVFS"
 echo 0 >"$PF_DEV/sriov_drivers_autoprobe"
 echo 1 >"$SRIOV_NUMVFS"
+ensure_dma_domain "$(readlink "$PF_DEV/virtfn0" | xargs basename)"
 "$VFMIG_TOOL" "$PF" set_tracked 0 1 "$IOVA_BITS"
 "$VFMIG_TOOL" "$PF" enable_migratable 0
 # The plugin's dump-side capture refuses an all-zeros vf_uuid, and the
@@ -227,12 +244,12 @@ grep -qaE 'vfmig SAVE: claimed_vfs=[0-9]+ records_written=[1-9][0-9]* failed=0' 
 	|| { grep -aE 'vfmig SAVE|vfmig: captured' "$IMG/dump.log" >&2 || true; die "SAVE did not write >=1 record"; }
 note "image dir has mlx5_vfmig.img + $(basename "$BLOB") ($(stat -c%s "$BLOB") bytes)"
 
-# CHECKPOINT_DEVICES parked the VF datapath at the freeze point, and
-# fini(DUMP) resumed it. Assert both so a regression that drops the
-# suspend/resume (and thus snapshots a live datapath, or strands a VF in
-# STOP) is caught, not silently tolerated.
-grep -qaE 'checkpoint: parked [1-9][0-9]* VF datapath' "$IMG/dump.log" \
-	|| { grep -aE 'checkpoint:' "$IMG/dump.log" >&2 || true; die "CHECKPOINT_DEVICES did not park the VF datapath"; }
+# The plugin's suspend_ibdev hook parked the VF datapath before the memory
+# dump, and fini(DUMP) resumed it. Assert both so a regression that drops
+# the suspend/resume (and thus snapshots a live datapath, or strands a VF
+# in STOP) is caught, not silently tolerated.
+grep -qaE "vfmig: parked VF datapath pf=$PF vf_id=0 \(.*\) before memory dump" "$IMG/dump.log" \
+	|| { grep -aE 'parked VF datapath' "$IMG/dump.log" >&2 || true; die "the dump did not park the VF datapath"; }
 grep -qaE 'fini-DUMP resume: resumed=[1-9][0-9]* resume_failed=0' "$IMG/dump.log" \
 	|| { grep -aE 'fini-DUMP resume' "$IMG/dump.log" >&2 || true; die "fini(DUMP) did not resume the parked VF datapath"; }
 note "datapath parked at checkpoint and resumed at fini"
@@ -246,6 +263,7 @@ echo 1 >"$SRIOV_NUMVFS"
 # resolver. Stamp the same UUID the source carried. Deliberately do NOT
 # bind or enable_migratable here -- the restore tool's LOAD path drives
 # both itself.
+ensure_dma_domain "$(readlink "$PF_DEV/virtfn0" | xargs basename)"
 "$VFMIG_TOOL" "$PF" set_tracked 0 1 "$IOVA_BITS"
 "$VFMIG_TOOL" "$PF" set_vf_uuid 0 "$VF_UUID"
 DEST_BDF="$(readlink "$PF_DEV/virtfn0" | xargs basename)"
