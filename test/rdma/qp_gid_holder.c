@@ -4,7 +4,7 @@
  *
  * Self-loop RC QP holder for run_vfmig_qp_traffic_cr.sh.
  *
- *   qp_gid_holder <ibdev> <status_path> <sgid_index> [rnr-held|comm-est]
+ *   qp_gid_holder <ibdev> <status_path> <sgid_index> [rnr-held|comm-est|close-async]
  *
  * Creates a PD, CQ and RC QP, connects the QP to itself through GID
  * <sgid_index> on port 1, and exchanges one zero-length SEND with itself
@@ -13,8 +13,9 @@
  * timer is the longest, 491 ms, so the held send sits rewound between
  * retries. With "comm-est" it adds a CQ and two RC QPs, one left in RTR,
  * and sends it one SEND from the other, which queues IBV_EVENT_COMM_EST
- * for the RTR QP; the holder leaves it unread. Writes "READY" once that
- * worked, then waits:
+ * for the RTR QP; the holder leaves it unread. With "close-async" it
+ * closes the context's async event file, which the dump must refuse.
+ * Writes "READY" once that worked, then waits:
  *
  *   SIGUSR2  write "STATE <n>" (ibv_query_qp), touching nothing else
  *   SIGUSR1  check the QP is still RTS; with "comm-est", read the async
@@ -44,7 +45,7 @@ static struct ibv_cq *cq;
 static struct ibv_qp *qp;
 static const char *status_path;
 static volatile sig_atomic_t want_state, want_check, terminate;
-static int rnr_held, comm_est;
+static int rnr_held, comm_est, close_async;
 
 static void status(const char *fmt, ...)
 {
@@ -283,8 +284,12 @@ int main(int argc, char **argv)
 		rnr_held = 1;
 	else if (argc == 5 && !strcmp(argv[4], "comm-est"))
 		comm_est = 1;
+	else if (argc == 5 && !strcmp(argv[4], "close-async"))
+		close_async = 1;
 	else if (argc != 4)
-		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est]\n", argv[0]), 2;
+		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est|close-async]\n",
+			       argv[0]),
+		       2;
 	status_path = argv[2];
 
 	list = ibv_get_device_list(&n);
@@ -321,6 +326,11 @@ int main(int argc, char **argv)
 	if (comm_est && raise_comm_est(atoi(argv[3]), msg, sizeof(msg))) {
 		fprintf(stderr, "comm-est: %s\n", msg);
 		status("%s (before dump)", msg);
+		return 2;
+	}
+	if (close_async && close(ctx->async_fd)) {
+		fprintf(stderr, "close async fd: %s\n", strerror(errno));
+		status("FAIL: close async fd (before dump)");
 		return 2;
 	}
 

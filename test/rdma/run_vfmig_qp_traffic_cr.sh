@@ -42,6 +42,9 @@
 #             the restored holder must read that event, for that QP,
 #             first. The --leave-running dump bounces the port, so the
 #             PORT_ERR and PORT_ACTIVE it queues follow, and nothing else.
+#   noasync   the holder closes the context's async event file. criu dump
+#             --leave-running must refuse it, naming the file, with no
+#             SAVE; the tasks keep running and the QP passes traffic.
 #
 # Hardware-only; needs >= max(SRC_VF,DST_VF)+1 VFs and a PF netdev (for the
 # VF admin MAC). Self-skips to PASS when a precondition is missing; set
@@ -80,7 +83,7 @@ IOVA_BITS="${IOVA_BITS:-0}"
 DEV_DIR="/dev/mlx5_vfmig"
 SRC_VF="${SRC_VF:-0}"
 DST_VF="${DST_VF:-1}"
-MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev}"
+MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev noasync}"
 IP="${IP:-192.168.250.10}"
 MAC="${MAC:-02:00:00:fa:00:10}"
 WANT_HW="${VFMIG_CR_HW:-auto}"
@@ -247,7 +250,9 @@ command -v systemd-run >/dev/null 2>&1 || need_hw "systemd-run not found"
 PF_NET="$(ls "$PF_DEV/net" 2>/dev/null | head -1)"
 [[ -n "$PF_NET" ]] || need_hw "PF $PF has no netdev (needed to set the VF admin MAC)"
 for m in $MODES; do
-	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev) ;; *) die "unknown mode '$m'" ;; esac
+	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev|noasync) ;;
+	*) die "unknown mode '$m'" ;;
+	esac
 done
 
 note "PF=$PF ($PF_NET) SRC_VF=$SRC_VF DST_VF=$DST_VF numvfs=$NUMVFS IP=$IP MAC=$MAC"
@@ -398,6 +403,7 @@ run_mode() {
 	HOLDER_EXTRA=""
 	[[ "$MODE" == rnrheld ]] && HOLDER_EXTRA=rnr-held
 	[[ "$MODE" == asyncev ]] && HOLDER_EXTRA=comm-est
+	[[ "$MODE" == noasync ]] && HOLDER_EXTRA=close-async
 	mkdir -p "$IMG"
 
 	sect "[$MODE] source"
@@ -470,6 +476,14 @@ run_mode() {
 		migrate_to_dest
 		grep -qaE "RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_EVENTS\\($QUEUED events\\) ok" "$IMG/restore.log" \
 			|| { grep -a 'RESTORE_EVENTS' "$IMG/restore.log" >&2; fail "pie did not restore the queued event"; }
+		;;
+	noasync)
+		dump 1 --leave-running
+		out="$(grep -aoE 'the default async event file, event_file_id [0-9]+, has no fd in the dumped tree' "$IMG/dump.log")" \
+			|| { tail -40 "$IMG/dump.log" >&2; fail "dump did not refuse the closed async event file"; }
+		note "refused: $out"
+		grep -qaE 'vfmig: captured|vfmig SAVE:' "$IMG/dump.log" && fail "SAVE ran on a refused dump"
+		expect_source_back 1
 		;;
 	migrate)
 		dump 0
