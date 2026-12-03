@@ -17,10 +17,8 @@
 #     - when the destination VFs have distinct non-zero node GUIDs, each
 #       context's live node GUID is its own destination's.
 #   SPLIT=1 (default) holds the two contexts in two processes of one
-#   tree, one VF each. SPLIT=0 holds both in one process: that needs the
-#   kernel to name the device in the async event file's fdinfo; until it
-#   does, the dump refuses ("refusing to guess"), and the gate reports
-#   that.
+#   tree, one VF each. SPLIT=0 holds both in one process, which relies on
+#   the async event file's fdinfo naming its device.
 #
 # MODE=one_vf: two contexts on VF_A in one process. Restore remaps UAR
 #   VMAs by source cdev path, so more than one context per VF is not
@@ -336,10 +334,6 @@ note "holders ready: root pid=$PID_A${PID_B:+ child pid=$PID_B}"
 
 sect "criu dump (SAVE both VFs)"
 if ! "$CRIU" dump -t "$PID_A" -D "$IMG" -v4 -o dump.log --shell-job -L "$SANDBOX" >/dev/null 2>&1; then
-	if [[ "$SPLIT" == "0" ]] && grep -qa "refusing to guess" "$IMG/dump.log"; then
-		grep -aE "infinibandevent .*refusing to guess" "$IMG/dump.log" >&2 || true
-		die "SPLIT=0: the dump cannot tell which device each async event file belongs to (kernel fdinfo names ctxn only); needs the kernel to add the device to event-file fdinfo"
-	fi
 	tail -80 "$IMG/dump.log" >&2 2>/dev/null || true
 	die "criu dump failed (see $IMG/dump.log)"
 fi
@@ -357,7 +351,7 @@ CTXN_B="$(capture_ctxn "$IB_B")"
 	|| die "contexts did not collide ($IB_A ctxn=$CTXN_A, $IB_B ctxn=$CTXN_B); the gate would prove nothing"
 note "ctxns collide: $IB_A ctxn=$CTXN_A, $IB_B ctxn=$CTXN_B"
 for ib in "$IB_A" "$IB_B"; do
-	grep -qaE "Dumping infinibandevent anon_inode [0-9]+ with id 0x[0-9a-f]+ ibdev=$ib ctxn $CTXN_A" "$IMG/dump.log" \
+	grep -qaE "Dumping infinibandevent anon_inode [0-9]+ with id 0x[0-9a-f]+: async event file event_file_id [0-9]+ \\(default\\) ibdev=$ib ctxn $CTXN_A " "$IMG/dump.log" \
 		|| { grep -aE 'Dumping infinibandevent' "$IMG/dump.log" >&2 || true; die "no async event file dumped for $ib"; }
 done
 note "each async event file resolved to its own ibdev"
