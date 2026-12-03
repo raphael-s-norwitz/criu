@@ -116,4 +116,29 @@ int rdma_capture_uobj_dag(void);
  */
 int rdma_send_bind_dmabuf_mr(int cmd_fd, uint32_t driver_id, uint32_t handle, int dmabuf_fd);
 
+/* struct ib_uverbs_queued_event (ib_user_ioctl_verbs.h). */
+struct rdma_queued_event {
+	uint64_t element;
+	uint32_t event_type;
+	uint32_t obj_type;
+	uint32_t obj_handle;
+	uint32_t reserved;
+};
+
+/*
+ * An ioctl attribute's length is 16 bits, so one CHECKPOINT_PEEK_EVENTS
+ * or RESTORE_EVENTS call carries at most this many events, and neither
+ * takes an offset.
+ */
+#define RDMA_QUEUED_EVENTS_MAX (UINT16_MAX / sizeof(struct rdma_queued_event))
+
+/*
+ * CHECKPOINT_PEEK_EVENTS on @uf's context for the async event file
+ * @async_fd: up to @max of its queued events, oldest first, into @buf,
+ * without dequeuing them, and the number queued into @total, which can
+ * exceed @max. Returns 0 or -errno.
+ */
+int rdma_peek_async_events(const struct rdma_dumped_ufile *uf, int async_fd, struct rdma_queued_event *buf,
+			   uint32_t max, uint32_t *total);
+
 #endif /* __CR_RDMA_INTERNAL_H__ */

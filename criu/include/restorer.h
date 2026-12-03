@@ -296,6 +296,32 @@ struct rst_rdma_qp {
 	u8 uhw_in_buf[RST_RDMA_QP_UHW_IN_MAX];
 };
 
+/* struct ib_uverbs_queued_event (kernel UAPI), as RESTORE_EVENTS takes it. */
+struct rst_rdma_event {
+	u64 element;
+	u32 event_type;
+	u32 obj_type;
+	u32 obj_handle;
+	u32 reserved;
+};
+
+/*
+ * One async event file's queued events, for the pie to put back with
+ * UVERBS_METHOD_RESTORE_EVENTS after every RESTORE_CQ and RESTORE_QP, so
+ * the objects they name exist. Every context's CQs and QPs are restored
+ * by then, whichever camp restored them. @cmd_fd and @async_fd are high
+ * dups of the context's cdev and of the async event file, which the pie
+ * closes. @first and @n index task_restore_args::rdma_events.
+ */
+struct rst_rdma_event_file {
+	int cmd_fd;
+	int async_fd;
+	u32 ufile_id; /* diagnostics only */
+	u32 kernel_driver_id;
+	u32 first;
+	u32 n;
+};
+
 struct task_restore_args {
 	struct thread_restore_args *t; /* thread group leader */
 
@@ -348,6 +374,11 @@ struct task_restore_args {
 
 	struct rst_rdma_mr *rdma_mrs;
 	unsigned int rdma_mrs_n;
+
+	struct rst_rdma_event_file *rdma_event_files;
+	unsigned int rdma_event_files_n;
+	struct rst_rdma_event *rdma_events;
+	unsigned int rdma_events_n;
 
 	struct rlimit64 *rlims;
 	unsigned int rlims_n;

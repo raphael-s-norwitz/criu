@@ -1751,6 +1751,119 @@ int rdma_prepare_rdma_qps(struct task_restore_args *ta)
 	return 0;
 }
 
+struct rdma_pending_event_file {
+	struct list_head link;
+	int cmd_fd_dup;
+	int async_fd_dup;
+	uint32_t ufile_id;
+	uint32_t kernel_driver_id;
+	size_t n;
+	struct rst_rdma_event *events;
+};
+
+static LIST_HEAD(rdma_pending_event_files);
+static size_t rdma_pending_events_n;
+
+int rdma_queue_restore_events(int cmd_fd, int async_fd, uint32_t ufile_id, uint32_t kernel_driver_id,
+			      UverbsQueuedEvent **queued, size_t n)
+{
+	struct rdma_pending_event_file *p;
+	size_t i;
+
+	if (!n)
+		return 0;
+	p = xzalloc(sizeof(*p));
+	if (!p)
+		return -1;
+	p->cmd_fd_dup = p->async_fd_dup = -1;
+	p->events = xmalloc(n * sizeof(*p->events));
+	if (!p->events)
+		goto err;
+	for (i = 0; i < n; i++) {
+		p->events[i].element = queued[i]->element;
+		p->events[i].event_type = queued[i]->event_type;
+		p->events[i].obj_type = queued[i]->obj_type;
+		p->events[i].obj_handle = queued[i]->obj_handle;
+		p->events[i].reserved = 0;
+	}
+	p->cmd_fd_dup = fcntl(cmd_fd, F_DUPFD_CLOEXEC, RDMA_PIE_CMD_FD_MIN);
+	p->async_fd_dup = fcntl(async_fd, F_DUPFD_CLOEXEC, RDMA_PIE_CMD_FD_MIN);
+	if (p->cmd_fd_dup < 0 || p->async_fd_dup < 0) {
+		pr_perror("uobj DAG: ufile_id=%#x: dup of the cdev or async event file for the pie failed", ufile_id);
+		goto err;
+	}
+	p->ufile_id = ufile_id;
+	p->kernel_driver_id = kernel_driver_id;
+	p->n = n;
+	list_add_tail(&p->link, &rdma_pending_event_files);
+	rdma_pending_events_n += n;
+	pr_info("uobj DAG: ufile_id=%#x: %zu queued async event(s) staged for pie RESTORE_EVENTS\n", ufile_id, n);
+	return 0;
+err:
+	if (p->cmd_fd_dup >= 0)
+		close(p->cmd_fd_dup);
+	if (p->async_fd_dup >= 0)
+		close(p->async_fd_dup);
+	xfree(p->events);
+	xfree(p);
+	return -1;
+}
+
+int rdma_prepare_rdma_events(struct task_restore_args *ta)
+{
+	struct rdma_pending_event_file *p, *n;
+	struct rst_rdma_event *ev;
+	u32 first = 0;
+
+	ta->rdma_event_files = (struct rst_rdma_event_file *)rst_mem_align_cpos(RM_PRIVATE);
+	ta->rdma_event_files_n = 0;
+	list_for_each_entry(p, &rdma_pending_event_files, link) {
+		struct rst_rdma_event_file *r = rst_mem_alloc(sizeof(*r), RM_PRIVATE);
+
+		if (!r) {
+			pr_err("uobj DAG: rst_mem_alloc(RM_PRIVATE) for ufile_id=%#x's event file failed\n",
+			       p->ufile_id);
+			return -1;
+		}
+		r->cmd_fd = p->cmd_fd_dup;
+		r->async_fd = p->async_fd_dup;
+		r->ufile_id = p->ufile_id;
+		r->kernel_driver_id = p->kernel_driver_id;
+		r->first = first;
+		r->n = p->n;
+		first += p->n;
+		ta->rdma_event_files_n++;
+	}
+
+	ta->rdma_events = (struct rst_rdma_event *)rst_mem_align_cpos(RM_PRIVATE);
+	ta->rdma_events_n = 0;
+	if (rdma_pending_events_n) {
+		ev = rst_mem_alloc(rdma_pending_events_n * sizeof(*ev), RM_PRIVATE);
+		if (!ev) {
+			pr_err("uobj DAG: rst_mem_alloc(RM_PRIVATE) for %zu queued async events failed\n",
+			       rdma_pending_events_n);
+			return -1;
+		}
+		list_for_each_entry(p, &rdma_pending_event_files, link) {
+			memcpy(ev, p->events, p->n * sizeof(*ev));
+			ev += p->n;
+		}
+		ta->rdma_events_n = rdma_pending_events_n;
+	}
+
+	list_for_each_entry_safe(p, n, &rdma_pending_event_files, link) {
+		list_del(&p->link);
+		xfree(p->events);
+		xfree(p);
+	}
+	rdma_pending_events_n = 0;
+
+	if (ta->rdma_event_files_n)
+		pr_info("uobj DAG: staged %u queued async event(s) on %u event file(s) for pie RESTORE_EVENTS\n",
+			ta->rdma_events_n, ta->rdma_event_files_n);
+	return 0;
+}
+
 int rdma_prepare_rdma_mrs(struct task_restore_args *ta)
 {
 	struct rdma_pending_mr *p, *n;

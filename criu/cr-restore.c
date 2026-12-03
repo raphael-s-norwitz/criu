@@ -693,6 +693,9 @@ static int restore_one_alive_task(int pid, CoreEntry *core)
 	if (rdma_prepare_rdma_mrs(ta))
 		return -1;
 
+	if (rdma_prepare_rdma_events(ta))
+		return -1;
+
 	if (fixup_sysv_shmems())
 		return -1;
 
@@ -3457,6 +3460,8 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 	RST_MEM_FIXUP_PPTR(task_args->rdma_cqs);
 	RST_MEM_FIXUP_PPTR(task_args->rdma_qps);
 	RST_MEM_FIXUP_PPTR(task_args->rdma_mrs);
+	RST_MEM_FIXUP_PPTR(task_args->rdma_event_files);
+	RST_MEM_FIXUP_PPTR(task_args->rdma_events);
 	RST_MEM_FIXUP_PPTR(task_args->tcp_socks);
 	RST_MEM_FIXUP_PPTR(task_args->timerfd);
 	RST_MEM_FIXUP_PPTR(task_args->posix_timers);

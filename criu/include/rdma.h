@@ -436,6 +436,24 @@ int rdma_prepare_rdma_cqs(struct task_restore_args *ta);
 int rdma_prepare_rdma_qps(struct task_restore_args *ta);
 
 /*
+ * Queue the async events @queued (@n of them, oldest first) that the
+ * image holds for the async event file @async_fd of the context on
+ * @cmd_fd, for the pie to put back once the context's CQs and QPs are
+ * restored. Dups both fds for the pie. Returns 0, or -1.
+ */
+int rdma_queue_restore_events(int cmd_fd, int async_fd, uint32_t ufile_id, uint32_t kernel_driver_id,
+			      UverbsQueuedEvent **queued, size_t n);
+
+/*
+ * Burst the event files queued by rdma_queue_restore_events() into
+ * ta->rdma_event_files[] and their events into ta->rdma_events[]. Called
+ * once from the sigreturn-args prep in cr-restore.c, after
+ * rdma_prepare_rdma_mrs(). Always anchors both arrays at the current
+ * RM_PRIVATE cursor. Returns 0, or -1.
+ */
+int rdma_prepare_rdma_events(struct task_restore_args *ta);
+
+/*
  * RDMA driver-name resolution (criu/rdma/driver.c):
  *
  *   rdma_driver_name_from_ibdev()

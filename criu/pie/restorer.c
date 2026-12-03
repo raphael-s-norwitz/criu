@@ -1039,6 +1039,14 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 #define UVERBS_ATTR_RESTORE_QP_RESP_QPN	     11
 #endif
 
+#ifndef UVERBS_METHOD_RESTORE_EVENTS
+#define UVERBS_METHOD_RESTORE_EVENTS 7
+#endif
+#ifndef UVERBS_ATTR_RESTORE_EVENTS_FD
+#define UVERBS_ATTR_RESTORE_EVENTS_FD	0
+#define UVERBS_ATTR_RESTORE_EVENTS_LIST 1
+#endif
+
 /*
  * Byte-identical local mirror of struct ib_uverbs_qp_cap (kernel UAPI),
  * the 20-byte payload of UVERBS_ATTR_RESTORE_QP_CAP -- the pie twin of
@@ -1289,6 +1297,48 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 
 	pr_info("RDMA: ufile_id=%x RESTORE_CQ(target_handle=%u, cqe=%u, driver_id=%u) ok\n", r->ufile_id,
 		r->target_handle, resp_cqe, r->kernel_driver_id);
+	return 0;
+}
+
+/*
+ * Put one async event file's checkpointed events back with
+ * UVERBS_METHOD_RESTORE_EVENTS, in one call: the kernel puts each call's
+ * events ahead of everything queued, so splitting a file's events would
+ * reverse their order.
+ */
+static int restore_rdma_events(struct rst_rdma_event_file *r, struct rst_rdma_event *events)
+{
+	struct {
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[2];
+	} cmd = {};
+	int ret;
+
+	cmd.hdr.object_id = UVERBS_OBJECT_RESTORE;
+	cmd.hdr.method_id = UVERBS_METHOD_RESTORE_EVENTS;
+	cmd.hdr.driver_id = r->kernel_driver_id;
+
+	cmd.attrs[0].attr_id = UVERBS_ATTR_RESTORE_EVENTS_FD;
+	cmd.attrs[0].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[0].data = r->async_fd;
+
+	cmd.attrs[1].attr_id = UVERBS_ATTR_RESTORE_EVENTS_LIST;
+	cmd.attrs[1].len = (uint16_t)(r->n * sizeof(*events));
+	cmd.attrs[1].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[1].data = (uintptr_t)(events + r->first);
+
+	cmd.hdr.num_attrs = 2;
+	cmd.hdr.length = sizeof(cmd.hdr) + 2 * sizeof(cmd.attrs[0]);
+
+	ret = sys_ioctl(r->cmd_fd, RDMA_VERBS_IOCTL, (unsigned long)&cmd);
+	sys_close(r->cmd_fd);
+	sys_close(r->async_fd);
+	if (ret < 0) {
+		pr_err("RDMA: ufile_id=%x RESTORE_EVENTS(%u events, driver_id=%u) failed: %d\n", r->ufile_id, r->n,
+		       r->kernel_driver_id, ret);
+		return -1;
+	}
+	pr_info("RDMA: ufile_id=%x RESTORE_EVENTS(%u events) ok\n", r->ufile_id, r->n);
 	return 0;
 }
 
@@ -2962,6 +3012,10 @@ __visible long __export_restore_task(struct task_restore_args *args)
 		pr_info("RDMA: pie restorer: dispatching %u QP(s)\n", args->rdma_qps_n);
 	for (i = 0; i < args->rdma_qps_n; i++)
 		if (restore_rdma_qp(&args->rdma_qps[i]) < 0)
+			goto core_restore_end;
+
+	for (i = 0; i < args->rdma_event_files_n; i++)
+		if (restore_rdma_events(&args->rdma_event_files[i], args->rdma_events) < 0)
 			goto core_restore_end;
 
 	if (args->rdma_mrs_n)

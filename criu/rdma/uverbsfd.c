@@ -107,11 +107,12 @@ static const char *rdma_event_file_ibdev(pid_t pid, uint32_t ctxn)
  * does not say which file was the default, so take a context's only
  * event file as it and refuse a context with more than one. rdma-core
  * opens exactly one per context. A completion channel is an
- * "[infinibandevent]" file too, and is counted here.
+ * "[infinibandevent]" file too, and is counted here. Returns the
+ * context's capture record, or NULL.
  */
-static int rdma_note_async_file(const char *ibdev, uint32_t ctxn, uint32_t id)
+static struct rdma_dumped_ufile *rdma_note_async_file(const char *ibdev, uint32_t ctxn, uint32_t id)
 {
-	struct rdma_dumped_ufile *uf;
+	struct rdma_dumped_ufile *uf, *found = NULL;
 
 	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
 		if (!uf->has_ctxn || uf->ctxn != ctxn || strcmp(uf->ibdev, ibdev))
@@ -120,20 +121,91 @@ static int rdma_note_async_file(const char *ibdev, uint32_t ctxn, uint32_t id)
 			pr_err("uverbs context ibdev=%s ctxn=%u holds event files id %#x and id %#x; only one async "
 			       "event file per context (and no completion channel) is supported\n",
 			       ibdev, ctxn, uf->async_file_id, id);
-			return -1;
+			return NULL;
 		}
 		uf->async_file_id = id;
 		uf->has_async_file = true;
+		if (!found)
+			found = uf;
 	}
+	return found;
+}
+
+/*
+ * The events queued unread on the async event file @lfd, into @uvae.
+ * Runs after the ibdevs are suspended, with the tasks frozen. Peeking
+ * dequeues nothing, so a dump that fails later leaves them for the
+ * process to read.
+ */
+static int rdma_dump_queued_async_events(const struct rdma_dumped_ufile *uf, int lfd, UverbsAsyncEvFileEntry *uvae)
+{
+	struct rdma_queued_event *buf;
+	UverbsQueuedEvent *qe;
+	uint32_t total, i;
+	int ret;
+
+	if (uf->holder_uctx_fd < 0) {
+		pr_err("infinibandevent id %#x ibdev=%s ctxn=%u: no dup of its context to peek queued events "
+		       "through\n",
+		       uvae->id, uf->ibdev, uf->ctxn);
+		return -1;
+	}
+	buf = xmalloc(RDMA_QUEUED_EVENTS_MAX * sizeof(*buf));
+	if (!buf)
+		return -1;
+	ret = rdma_peek_async_events(uf, lfd, buf, RDMA_QUEUED_EVENTS_MAX, &total);
+	if (ret) {
+		pr_err("infinibandevent id %#x ibdev=%s ctxn=%u: CHECKPOINT_PEEK_EVENTS failed: %s%s\n", uvae->id,
+		       uf->ibdev, uf->ctxn, strerror(-ret),
+		       ret == -EPROTONOSUPPORT ? " (kernel cannot peek queued async events)" : "");
+		goto err;
+	}
+	if (total > RDMA_QUEUED_EVENTS_MAX) {
+		pr_err("infinibandevent id %#x ibdev=%s ctxn=%u: %u async events queued unread, more than the %zu "
+		       "restore can carry; refusing to dump\n",
+		       uvae->id, uf->ibdev, uf->ctxn, total, RDMA_QUEUED_EVENTS_MAX);
+		goto err;
+	}
+	if (!total) {
+		xfree(buf);
+		return 0;
+	}
+
+	uvae->queued = xmalloc(total * sizeof(*uvae->queued));
+	qe = xmalloc(total * sizeof(*qe));
+	if (!uvae->queued || !qe) {
+		xfree(qe);
+		goto err;
+	}
+	for (i = 0; i < total; i++) {
+		uverbs_queued_event__init(&qe[i]);
+		qe[i].element = buf[i].element;
+		qe[i].event_type = buf[i].event_type;
+		qe[i].obj_type = buf[i].obj_type;
+		qe[i].obj_handle = buf[i].obj_handle;
+		uvae->queued[i] = &qe[i];
+		pr_info("infinibandevent id %#x: queued event %u: type %u element %#" PRIx64 " object type %u handle "
+			"%u\n",
+			uvae->id, i, qe[i].event_type, qe[i].element, qe[i].obj_type, qe[i].obj_handle);
+	}
+	uvae->n_queued = total;
+	xfree(buf);
 	return 0;
+err:
+	xfree(uvae->queued);
+	uvae->queued = NULL;
+	xfree(buf);
+	return -1;
 }
 
 static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 {
 	UverbsAsyncEvFileEntry uvae = UVERBS_ASYNC_EV_FILE_ENTRY__INIT;
 	FileEntry fe = FILE_ENTRY__INIT;
+	struct rdma_dumped_ufile *uf;
 	struct cr_img *img;
 	const char *ibdev;
+	int ret;
 
 	uvae.id = id;
 
@@ -151,18 +223,26 @@ static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 	ibdev = rdma_event_file_ibdev(p->pid, uvae.ctxn);
 	if (!ibdev)
 		return -1;
-	if (rdma_note_async_file(ibdev, uvae.ctxn, id))
+	uf = rdma_note_async_file(ibdev, uvae.ctxn, id);
+	if (!uf)
 		return -1;
 	uvae.ib_dev = (char *)ibdev;
+	if (rdma_dump_queued_async_events(uf, lfd, &uvae))
+		return -1;
 
-	pr_info("Dumping infinibandevent anon_inode %d with id %#x ibdev=%s ctxn %u\n", lfd, id, ibdev, uvae.ctxn);
+	pr_info("Dumping infinibandevent anon_inode %d with id %#x ibdev=%s ctxn %u (%zu queued events)\n", lfd, id,
+		ibdev, uvae.ctxn, uvae.n_queued);
 
 	fe.type = FD_TYPES__UVERBSASYNCFD;
 	fe.id = uvae.id;
 	fe.uvaefd = &uvae;
 
 	img = img_from_set(glob_imgset, CR_FD_FILES);
-	return pb_write_one(img, &fe, PB_FILE);
+	ret = pb_write_one(img, &fe, PB_FILE);
+	if (uvae.n_queued)
+		xfree(uvae.queued[0]);
+	xfree(uvae.queued);
+	return ret;
 }
 
 const struct fdtype_ops uverbs_async_eventfd_dump_ops = {
@@ -299,7 +379,8 @@ static int uverbs_alloc_default_async(struct uverbsfd_file_info *ui, int cmd_fd)
 
 	pr_info("uverbsfd id %#x ibdev=%s ctxn %u: default async event file id %#x allocated (held at fd %d)\n",
 		uvfe->id, uvfe->ib_dev, uvfe->ctxn, found->uvaefe->id, found->held_fd);
-	return 0;
+	return rdma_queue_restore_events(cmd_fd, found->held_fd, uvfe->id, uvfe->driver_id, found->uvaefe->queued,
+					 found->uvaefe->n_queued);
 }
 
 static int uverbsasyncevfd_open(struct file_desc *d, int *new_fd)

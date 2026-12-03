@@ -350,6 +350,53 @@ static int dmabuf_fds_append(int fd, uint32_t *index_out)
 #define UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP 2
 #endif
 
+#ifndef UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS
+#define UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS 6
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD
+#define UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD 0
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST
+#define UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST 1
+#endif
+#ifndef UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL
+#define UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL 2
+#endif
+
+_Static_assert(sizeof(struct rdma_queued_event) == 24, "struct ib_uverbs_queued_event is 24 bytes");
+
+int rdma_peek_async_events(const struct rdma_dumped_ufile *uf, int async_fd, struct rdma_queued_event *buf,
+			   uint32_t max, uint32_t *total)
+{
+	struct {
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[3];
+	} cmd = {};
+
+	*total = 0;
+	cmd.hdr.object_id = RDMA_UVERBS_OBJECT_RESTORE;
+	cmd.hdr.method_id = UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS;
+	cmd.hdr.driver_id = uf->kernel_driver_id;
+
+	cmd.attrs[0].attr_id = UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD;
+	cmd.attrs[0].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[0].data = async_fd;
+
+	cmd.attrs[1].attr_id = UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST;
+	cmd.attrs[1].len = max * sizeof(*buf);
+	cmd.attrs[1].data = (uintptr_t)buf;
+
+	cmd.attrs[2].attr_id = UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL;
+	cmd.attrs[2].len = sizeof(*total);
+	cmd.attrs[2].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[2].data = (uintptr_t)total;
+
+	cmd.hdr.num_attrs = 3;
+	cmd.hdr.length = sizeof(cmd.hdr) + 3 * sizeof(cmd.attrs[0]);
+
+	return ioctl(uf->holder_uctx_fd, RDMA_VERBS_IOCTL, &cmd) < 0 ? -errno : 0;
+}
+
 struct rdma_uobj_events {
 	uint64_t user_handle;
 	uint32_t async_file_id; /* 0: the object has no async event file */
@@ -516,8 +563,8 @@ static void rdma_note_unbound_mr(int uctx_fd, uint32_t driver_id, uint32_t handl
 	}
 	/*
 	 * Our own dup of the holder cdev, not @uctx_fd itself: the walk's
-	 * dups are closed the moment it finishes (see rdma_capture_uobj_dag),
-	 * well before the abort path could want to rebind, and by then the
+	 * dups are closed at emit (see rdma_emit_uobj_dag), before the
+	 * abort path could want to rebind, and by then the
 	 * number may name something else entirely -- another ufile, whose
 	 * MR handles mean something different.
 	 */
@@ -1521,18 +1568,11 @@ out:
 		xfree(ib);
 	}
 	/*
-	 * The holder cdev dups exist only for this walk (QUERY_MR / plugin
-	 * QUERY_CQ / QUERY_QP). Close them now -- the emit phase serializes
-	 * from the already-packed capture list and needs no fd -- but keep
-	 * the ufile records: emit reads each one's uvfe_id, back-filled by
-	 * dump_uverbsfile() after this returns.
+	 * Keep the ufile records and their holder cdev dups: emit reads each
+	 * one's uvfe_id, back-filled by dump_uverbsfile() after this returns,
+	 * and dump_async_eventfile() peeks each context's queued async events
+	 * through its dup. Emit drops both.
 	 */
-	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
-		if (uf->holder_uctx_fd >= 0) {
-			close(uf->holder_uctx_fd);
-			uf->holder_uctx_fd = -1;
-		}
-	}
 	if (ret) {
 		rdma_drop_captured_uobjs();
 		rdma_drop_dumped_ufiles();

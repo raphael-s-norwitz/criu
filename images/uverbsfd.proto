@@ -50,6 +50,20 @@ message uverbs_file_entry {
 	optional uint32		holder_fd	= 8;
 };
 
+/*
+ * An async event queued on the file and not yet read at dump, as
+ * UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS returns it. element and event_type
+ * are what read() returns; obj_type (UVERBS_OBJECT_CQ or _QP) and
+ * obj_handle name the object by its handle in the context, or are 0 for
+ * a device or port event.
+ */
+message uverbs_queued_event {
+	required uint64		element		= 1;
+	required uint32		event_type	= 2;
+	required uint32		obj_type	= 3;
+	required uint32		obj_handle	= 4;
+};
+
 message uverbs_async_ev_file_entry {
 	required uint32		id		= 1;
 	optional uint32		ctxn		= 2;
@@ -59,4 +73,6 @@ message uverbs_async_ev_file_entry {
 	 * file belongs to.
 	 */
 	optional string		ib_dev		= 3;
+	/* Oldest first; restore queues them ahead of any raised since. */
+	repeated uverbs_queued_event	queued	= 7;
 };
