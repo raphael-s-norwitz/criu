@@ -413,6 +413,32 @@ static int uverbs_alloc_event_files(struct uverbsfd_file_info *ui, int cmd_fd)
 	return 0;
 }
 
+int rdma_restored_event_file_fd(uint32_t ufile_id, uint32_t event_file_id, bool comp_channel)
+{
+	struct uverbsasyncevfd_file_info *a;
+	struct uverbs_collected_ufile *cu;
+	UverbsFileEntry *uvfe = NULL;
+
+	list_for_each_entry(cu, &uverbs_collected_ufiles, link)
+		if (cu->ui->uvfe->id == ufile_id)
+			uvfe = cu->ui->uvfe;
+	if (!uvfe) {
+		pr_err("uverbsfd id %#x: no such context in the image\n", ufile_id);
+		return -1;
+	}
+	list_for_each_entry(a, &uverbs_collected_async_files, link) {
+		if (!uverbs_event_file_of(a->uvaefe, uvfe) || a->uvaefe->event_file_id != event_file_id ||
+		    uverbs_event_file_is_comp(a->uvaefe) != comp_channel)
+			continue;
+		if (a->held_fd < 0)
+			break;
+		return a->held_fd;
+	}
+	pr_err("uverbsfd id %#x ibdev=%s ctxn %u: no restored %s with event_file_id %u\n", ufile_id, uvfe->ib_dev,
+	       uvfe->ctxn, comp_channel ? "completion channel" : "async event file", event_file_id);
+	return -1;
+}
+
 static int uverbsasyncevfd_open(struct file_desc *d, int *new_fd)
 {
 	struct uverbsasyncevfd_file_info *ui;

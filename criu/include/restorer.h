@@ -273,9 +273,14 @@ struct rst_rdma_cq {
  * driver-private UHW_IN is packed master-side by the owning plugin's
  * RDMA_RESTORE_UOBJ_QP_UHW_PACK hook and carried inline. @expected_qpn
  * (when @has_expected_qpn) is verified against the kernel's RESP_QPN.
+ * @async_fd is a high-fd dup of the QP's restored async event file,
+ * which the pie closes too; @async_events_reported restarts where the
+ * dump read it.
  */
 struct rst_rdma_qp {
 	int cmd_fd;
+	int async_fd;
+	u32 async_events_reported;
 	u32 ufile_id; /* diagnostics only */
 	u32 kernel_driver_id;
 	u32 target_handle;

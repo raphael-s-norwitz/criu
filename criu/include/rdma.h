@@ -455,6 +455,14 @@ int rdma_queue_restore_events(int cmd_fd, int async_fd, uint32_t ufile_id, uint3
 			      UverbsQueuedEvent **queued, size_t n);
 
 /*
+ * The fd criu holds for the event file the context with image id
+ * @ufile_id had as @event_file_id, a completion channel if
+ * @comp_channel, else an async event file. Valid while the context's
+ * uverbsfd_open() restores its objects. Returns the fd, or -1.
+ */
+int rdma_restored_event_file_fd(uint32_t ufile_id, uint32_t event_file_id, bool comp_channel);
+
+/*
  * Burst the event files queued by rdma_queue_restore_events() into
  * ta->rdma_event_files[] and their events into ta->rdma_events[]. Called
  * once from the sigreturn-args prep in cr-restore.c, after

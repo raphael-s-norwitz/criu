@@ -1036,7 +1036,9 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 #define UVERBS_ATTR_RESTORE_QP_STATE	     6
 #define UVERBS_ATTR_RESTORE_QP_USER_HANDLE   7
 #define UVERBS_ATTR_RESTORE_QP_CAP	     8
+#define UVERBS_ATTR_RESTORE_QP_EVENT_FD	     10
 #define UVERBS_ATTR_RESTORE_QP_RESP_QPN	     11
+#define UVERBS_ATTR_RESTORE_QP_ASYNC_EVENTS_REPORTED 12
 #endif
 
 #ifndef UVERBS_METHOD_RESTORE_EVENTS
@@ -1358,7 +1360,7 @@ static int restore_rdma_qp(struct rst_rdma_qp *r)
 {
 	struct {
 		struct ib_uverbs_ioctl_hdr hdr;
-		struct ib_uverbs_attr attrs[11];
+		struct ib_uverbs_attr attrs[13];
 	} cmd = {};
 	struct rst_qp_cap_local cap = {};
 	uint32_t resp_qpn = 0;
@@ -1431,6 +1433,17 @@ static int restore_rdma_qp(struct rst_rdma_qp *r)
 	cmd.attrs[n].data = (uintptr_t)&resp_qpn;
 	n++;
 
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_QP_EVENT_FD;
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->async_fd;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_QP_ASYNC_EVENTS_REPORTED;
+	cmd.attrs[n].len = sizeof(uint32_t);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->async_events_reported;
+	n++;
+
 	/*
 	 * Driver-private UHW_IN, packed master-side by the owning plugin's
 	 * RDMA_RESTORE_UOBJ_QP_UHW_PACK hook and carried inline in the pie
@@ -1450,6 +1463,7 @@ static int restore_rdma_qp(struct rst_rdma_qp *r)
 
 	ret = sys_ioctl(r->cmd_fd, RDMA_VERBS_IOCTL, (unsigned long)&cmd);
 	sys_close(r->cmd_fd);
+	sys_close(r->async_fd);
 	if (ret < 0) {
 		pr_err("RDMA: ufile_id=%x RESTORE_QP(target_handle=%u, pd=%u, scq=%u, rcq=%u, driver_id=%u) "
 		       "failed: %d\n",
