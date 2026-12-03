@@ -137,7 +137,7 @@ static struct rdma_dumped_ufile *rdma_note_async_file(const char *ibdev, uint32_
  * dequeues nothing, so a dump that fails later leaves them for the
  * process to read.
  */
-static int rdma_dump_queued_async_events(const struct rdma_dumped_ufile *uf, int lfd, UverbsAsyncEvFileEntry *uvae)
+static int rdma_dump_queued_async_events(const struct rdma_dumped_ufile *uf, int lfd, UverbsEventFileEntry *uvae)
 {
 	struct rdma_queued_event *buf;
 	UverbsQueuedEvent *qe;
@@ -200,7 +200,7 @@ err:
 
 static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 {
-	UverbsAsyncEvFileEntry uvae = UVERBS_ASYNC_EV_FILE_ENTRY__INIT;
+	UverbsEventFileEntry uvae = UVERBS_EVENT_FILE_ENTRY__INIT;
 	FileEntry fe = FILE_ENTRY__INIT;
 	struct rdma_dumped_ufile *uf;
 	struct cr_img *img;
@@ -251,7 +251,7 @@ const struct fdtype_ops uverbs_async_eventfd_dump_ops = {
 };
 
 struct uverbsasyncevfd_file_info {
-	UverbsAsyncEvFileEntry *uvaefe;
+	UverbsEventFileEntry *uvaefe;
 	struct file_desc d;
 	/* Allocated by its context's uverbsfd_open(), handed out on open. */
 	int held_fd;
@@ -432,7 +432,7 @@ static int collect_one_uverbsasyncevfd(void *o, ProtobufCMessage *base,
 {
 	struct uverbsasyncevfd_file_info *ui = o;
 
-	ui->uvaefe = pb_msg(base, UverbsAsyncEvFileEntry);
+	ui->uvaefe = pb_msg(base, UverbsEventFileEntry);
 	ui->held_fd = -1;
 	list_add_tail(&ui->link, &uverbs_collected_async_files);
 	file_desc_add(&ui->d, ui->uvaefe->id, &uverbs_async_eventfile_desc_ops);
@@ -444,7 +444,7 @@ static int collect_one_uverbsasyncevfd(void *o, ProtobufCMessage *base,
 
 struct collect_image_info uverbsasyncevfd_cinfo = {
 	.fd_type = CR_FD_UVERBSAE_FILE,
-	.pb_type = PB_UVERBS_ASYNC_EV_FILE,
+	.pb_type = PB_UVERBS_EVENT_FILE,
 	.priv_size = sizeof(struct uverbsasyncevfd_file_info),
 	.collect = collect_one_uverbsasyncevfd,
 };

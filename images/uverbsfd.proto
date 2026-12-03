@@ -64,7 +64,7 @@ message uverbs_queued_event {
 	required uint32		obj_handle	= 4;
 };
 
-message uverbs_async_ev_file_entry {
+message uverbs_event_file_entry {
 	required uint32		id		= 1;
 	optional uint32		ctxn		= 2;
 	/*

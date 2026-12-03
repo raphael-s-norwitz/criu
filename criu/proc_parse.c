@@ -2255,7 +2255,7 @@ static int parse_fdinfo_pid_s(int pid, int fd, int type, void *arg)
 					goto parse_err;
 				uve->has_ctxn = true;
 			} else if (type == FD_TYPES__UVERBSASYNCFD) {
-				UverbsAsyncEvFileEntry *uvae = arg;
+				UverbsEventFileEntry *uvae = arg;
 
 				ret = sscanf(str, "ctxn: %u", &uvae->ctxn);
 				if (ret != 1)
