@@ -4,7 +4,8 @@
  *
  * Self-loop RC QP holder for run_vfmig_qp_traffic_cr.sh.
  *
- *   qp_gid_holder <ibdev> <status_path> <sgid_index> [rnr-held|comm-est|close-async]
+ *   qp_gid_holder <ibdev> <status_path> <sgid_index>
+ *                 [rnr-held|comm-est|comp-channel|close-async]
  *
  * Creates a PD, CQ and RC QP, connects the QP to itself through GID
  * <sgid_index> on port 1, and exchanges one zero-length SEND with itself
@@ -13,16 +14,26 @@
  * timer is the longest, 491 ms, so the held send sits rewound between
  * retries. With "comm-est" it adds a CQ and two RC QPs, one left in RTR,
  * and sends it one SEND from the other, which queues IBV_EVENT_COMM_EST
- * for the RTR QP; the holder leaves it unread. With "close-async" it
- * closes the context's async event file, which the dump must refuse.
- * Writes "READY" once that worked, then waits:
+ * for the RTR QP; the holder leaves it unread. With "comp-channel" both
+ * CQs sit on one completion channel: the holder takes and acks one event
+ * of the main CQ and arms it again, then arms the second CQ and raises
+ * COMM_EST through it, leaving that CQ's event queued and reading the
+ * COMM_EST, so the RTR QP has reported an async event. One CQ cannot be
+ * armed with its event unread: libmlx5 advances the arm sequence number
+ * only in ibv_get_cq_event(), and firmware ignores an arm with a stale
+ * one.
+ * With "close-async" it closes the context's async event file, which the
+ * dump must refuse. Writes "READY" once that worked, then waits:
  *
  *   SIGUSR2  write "STATE <n>" (ibv_query_qp), touching nothing else
  *   SIGUSR1  check the QP is still RTS; with "comm-est", read the async
  *            events: the first must be the RTR QP's COMM_EST, and any
  *            others PORT_ERR or PORT_ACTIVE;
- *            then post the held send's receive and wait for both, or
- *            exchange another zero-length SEND; write "OK" or "FAIL: ..."
+ *            with "comp-channel", read the queued CQ event, which must be
+ *            the second CQ's and the only one, then exchange a SEND and
+ *            wait for the main CQ's event; then post the held send's receive and wait for
+ *            both, or exchange another zero-length SEND; write "OK" or
+ *            "FAIL: ..."
  *   SIGTERM  destroy everything, which waits for every reported event to
  *            have been acked, write "EXITED" and exit
  */
@@ -43,10 +54,11 @@
 static struct ibv_context *ctx;
 static struct ibv_pd *pd;
 static struct ibv_cq *cq;
+static struct ibv_comp_channel *channel;
 static struct ibv_qp *qp;
 static const char *status_path;
 static volatile sig_atomic_t want_state, want_check, terminate;
-static int rnr_held, comm_est, close_async;
+static int rnr_held, comm_est, comp_channel, close_async;
 
 static void status(const char *fmt, ...)
 {
@@ -154,9 +166,11 @@ static int raise_comm_est(int sgid_index, char *msg, size_t len)
 	struct timespec t0, t;
 	int got = 0, n, i;
 
-	est_cq = ibv_create_cq(ctx, 4, NULL, NULL, 0);
+	est_cq = ibv_create_cq(ctx, 4, NULL, channel, 0);
 	if (!est_cq)
 		return snprintf(msg, len, "FAIL: comm-est cq: %s", strerror(errno)), -1;
+	if (channel && ibv_req_notify_cq(est_cq, 0))
+		return snprintf(msg, len, "FAIL: comm-est req_notify_cq: %s", strerror(errno)), -1;
 	qia.send_cq = qia.recv_cq = est_cq;
 	est_rx = ibv_create_qp(pd, &qia);
 	est_tx = est_rx ? ibv_create_qp(pd, &qia) : NULL;
@@ -263,6 +277,65 @@ static int exchange(char *msg, size_t len)
 	return post(true, true, msg, len);
 }
 
+static bool comp_event_ready(int ms)
+{
+	struct pollfd p = { .fd = channel->fd, .events = POLLIN };
+
+	return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+/* Take one CQ event off the channel, which must be for @want, and ack it. */
+static int take_comp_event(struct ibv_cq *want, const char *what, char *msg, size_t len)
+{
+	struct ibv_cq *ev_cq;
+	void *ev_ctx;
+
+	if (!comp_event_ready(5000))
+		return snprintf(msg, len, "FAIL: no CQ event %s", what), -1;
+	if (ibv_get_cq_event(channel, &ev_cq, &ev_ctx))
+		return snprintf(msg, len, "FAIL: ibv_get_cq_event %s: %s", what, strerror(errno)), -1;
+	ibv_ack_cq_events(ev_cq, 1);
+	if (ev_cq != want)
+		return snprintf(msg, len, "FAIL: CQ event %s for %p, want %p", what, (void *)ev_cq, (void *)want), -1;
+	return 0;
+}
+
+static int arm(char *msg, size_t len)
+{
+	if (ibv_req_notify_cq(cq, 0))
+		return snprintf(msg, len, "FAIL: req_notify_cq: %s", strerror(errno)), -1;
+	return 0;
+}
+
+/*
+ * Before the dump: one event of cq taken and acked and cq armed again,
+ * then est_cq's event left queued by raise_comm_est(), and its COMM_EST
+ * read.
+ */
+static int queue_comp_event(int sgid_index, char *msg, size_t len)
+{
+	if (arm(msg, len) || exchange(msg, len) || take_comp_event(cq, "for the first exchange", msg, len) ||
+	    arm(msg, len))
+		return -1;
+	if (raise_comm_est(sgid_index, msg, len) || read_comm_est(msg, len))
+		return -1;
+	if (!comp_event_ready(5000))
+		return snprintf(msg, len, "FAIL: no CQ event queued for the comm-est CQ"), -1;
+	return 0;
+}
+
+/* After restore: est_cq's queued event and nothing else, then the armed cq fires. */
+static int check_comp_events(char *msg, size_t len)
+{
+	if (take_comp_event(est_cq, "queued before the dump", msg, len))
+		return -1;
+	if (comp_event_ready(0))
+		return snprintf(msg, len, "FAIL: a second CQ event is queued"), -1;
+	if (exchange(msg, len))
+		return -1;
+	return take_comp_event(cq, "for the armed CQ", msg, len);
+}
+
 static void on_sig(int sig)
 {
 	if (sig == SIGUSR1)
@@ -285,10 +358,13 @@ int main(int argc, char **argv)
 		rnr_held = 1;
 	else if (argc == 5 && !strcmp(argv[4], "comm-est"))
 		comm_est = 1;
+	else if (argc == 5 && !strcmp(argv[4], "comp-channel"))
+		comp_channel = 1;
 	else if (argc == 5 && !strcmp(argv[4], "close-async"))
 		close_async = 1;
 	else if (argc != 4)
-		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est|close-async]\n",
+		return fprintf(stderr,
+			       "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est|comp-channel|close-async]\n",
 			       argv[0]),
 		       2;
 	status_path = argv[2];
@@ -300,7 +376,12 @@ int main(int argc, char **argv)
 	if (!ctx)
 		return fprintf(stderr, "cannot open %s\n", argv[1]), 2;
 	pd = ibv_alloc_pd(ctx);
-	cq = pd ? ibv_create_cq(ctx, 16, NULL, NULL, 0) : NULL;
+	if (pd && comp_channel) {
+		channel = ibv_create_comp_channel(ctx);
+		if (!channel)
+			return fprintf(stderr, "comp channel: %s\n", strerror(errno)), 2;
+	}
+	cq = pd ? ibv_create_cq(ctx, 16, NULL, channel, 0) : NULL;
 	if (cq) {
 		struct ibv_qp_init_attr qia = {
 			.send_cq = cq,
@@ -326,6 +407,11 @@ int main(int argc, char **argv)
 	}
 	if (comm_est && raise_comm_est(atoi(argv[3]), msg, sizeof(msg))) {
 		fprintf(stderr, "comm-est: %s\n", msg);
+		status("%s (before dump)", msg);
+		return 2;
+	}
+	if (comp_channel && queue_comp_event(atoi(argv[3]), msg, sizeof(msg))) {
+		fprintf(stderr, "comp-channel: %s\n", msg);
 		status("%s (before dump)", msg);
 		return 2;
 	}
@@ -367,12 +453,15 @@ int main(int argc, char **argv)
 				status("FAIL: QP state %d, want RTS (%d)", st, IBV_QPS_RTS);
 			else if (comm_est && read_comm_est(msg, sizeof(msg)))
 				status("%s", msg);
+			else if (comp_channel && check_comp_events(msg, sizeof(msg)))
+				status("%s", msg);
 			else if (post(true, !rnr_held, msg, sizeof(msg)))
 				status("%s", msg);
 			else
 				status("OK");
 			rnr_held = 0;
 			comm_est = 0;
+			comp_channel = 0;
 		}
 		if (!terminate && !want_state && !want_check)
 			sigsuspend(&wait);
@@ -385,6 +474,8 @@ int main(int argc, char **argv)
 		ibv_destroy_cq(est_cq);
 	ibv_destroy_qp(qp);
 	ibv_destroy_cq(cq);
+	if (channel)
+		ibv_destroy_comp_channel(channel);
 	ibv_dealloc_pd(pd);
 	ibv_close_device(ctx);
 	status("EXITED");

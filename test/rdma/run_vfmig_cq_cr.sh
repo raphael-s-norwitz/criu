@@ -316,7 +316,7 @@ grep -qaE 'vfmig: RESTORE_CQ_UHW_PACK ufile_handle=[0-9]+ cqn=[0-9]+ cqe_size=(6
 	|| { grep -aE 'vfmig: RESTORE_CQ_UHW_PACK|RESTORE_CQ' "$RLOG" >&2 || true; die "RDMA_RESTORE_UOBJ_CQ_UHW_PACK hook did not fire"; }
 # The pie's minimal printf renders %x with a leading 0x (ufile_id);
 # target_handle/cqe/driver_id are %u (decimal).
-grep -qaE 'RDMA: ufile_id=0x[0-9a-f]+ RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, driver_id=[0-9]+\) ok' "$RLOG" \
+grep -qaE 'RDMA: ufile_id=0x[0-9a-f]+ RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, comp_channel=0, comp_events_queued=0, driver_id=[0-9]+\) ok' "$RLOG" \
 	|| { grep -aE 'RESTORE_CQ' "$RLOG" >&2 || true; die "pie RESTORE_CQ did not succeed"; }
 note "restore-side path fired: ucontext replay + CQ UHW pack + pie RESTORE_CQ ok"
 

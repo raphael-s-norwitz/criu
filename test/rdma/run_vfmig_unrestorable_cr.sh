@@ -10,7 +10,6 @@
 #   - leave the holder running with its context functional.
 #
 # Kinds (uverbs_ctx_holder HOLDER_UNRESTORABLE):
-#   cc   completion channel
 #   srq  SRQ
 #   wq   WQ
 #   rwq  RWQ indirection table (over one WQ, which is refused too)
@@ -48,7 +47,7 @@ PF="${PF:-0000:08:00.0}"
 VFMIG_TOOL="${VFMIG_TOOL:-mlx5_vfmig}"
 DEV_DIR="/dev/mlx5_vfmig"
 VF="${VF:-0}"
-KINDS="${KINDS:-cc srq wq rwq}"
+KINDS="${KINDS:-srq wq rwq}"
 # auto (default) | 1 (require hardware, fail on skip)
 WANT_HW="${VFMIG_CR_HW:-auto}"
 NUMVFS=$((VF + 1))
@@ -179,11 +178,10 @@ stop_holder() {
 
 kind_name() {
 	case "$1" in
-	cc)  echo "completion channel" ;;
 	srq) echo "SRQ" ;;
 	wq)  echo "WQ" ;;
 	rwq) echo "RWQ indirection table" ;;
-	*)   die "unknown kind '$1' in KINDS (want cc, srq, wq or rwq)" ;;
+	*)   die "unknown kind '$1' in KINDS (want srq, wq or rwq)" ;;
 	esac
 }
 

@@ -342,7 +342,7 @@ grep -qaE 'vfmig: RESTORE_QP_UHW_PACK ufile_handle=[0-9]+ qpn=[0-9]+' "$RLOG" \
 # The pie must restore the CQ before the QP; assert both succeed. The pie's
 # minimal printf renders %x with a leading 0x (ufile_id); the numeric fields
 # are %u (decimal).
-grep -qaE 'RDMA: ufile_id=0x[0-9a-f]+ RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, driver_id=[0-9]+\) ok' "$RLOG" \
+grep -qaE 'RDMA: ufile_id=0x[0-9a-f]+ RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, comp_channel=0, comp_events_queued=0, driver_id=[0-9]+\) ok' "$RLOG" \
 	|| { grep -aE 'RESTORE_CQ' "$RLOG" >&2 || true; die "pie RESTORE_CQ did not succeed"; }
 grep -qaE 'RDMA: ufile_id=0x[0-9a-f]+ RESTORE_QP\(target_handle=[0-9]+, qpn=[0-9]+, driver_id=[0-9]+\) ok' "$RLOG" \
 	|| { grep -aE 'RESTORE_QP' "$RLOG" >&2 || true; die "pie RESTORE_QP did not succeed"; }

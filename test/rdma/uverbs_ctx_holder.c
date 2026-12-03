@@ -39,9 +39,9 @@
  * contexts whose ctxns collide (ctxn is per-ibdev); listing the primary
  * device gives two contexts on one device.
  *
- * If HOLDER_UNRESTORABLE=cc|srq|wq|rwq is set, also create one object
- * restore cannot reproduce (a completion channel, an SRQ, a WQ, or an
- * RWQ indirection table over one WQ), on its own PD and CQ where it
+ * If HOLDER_UNRESTORABLE=srq|wq|rwq is set, also create one object
+ * restore cannot reproduce (an SRQ, a WQ, or an RWQ indirection table
+ * over one WQ), on its own PD and CQ where it
  * needs them. The dump must refuse the context. If the device cannot
  * create the object, the status file gets "UNSUPPORTED: ..." and the
  * holder exits 3.
@@ -463,7 +463,6 @@ static void write_status(const char *line)
 }
 
 static struct {
-	struct ibv_comp_channel *cc;
 	struct ibv_pd *pd;
 	struct ibv_cq *cq;
 	struct ibv_srq *srq;
@@ -481,15 +480,8 @@ static int create_unrestorable(const char *kind)
 	char msg[160];
 	const char *what;
 
-	if (!strcmp(kind, "cc")) {
-		what = "ibv_create_comp_channel";
-		g_unr.cc = ibv_create_comp_channel(g_ctx);
-		if (g_unr.cc)
-			return 0;
-		goto fail;
-	}
 	if (strcmp(kind, "srq") && strcmp(kind, "wq") && strcmp(kind, "rwq")) {
-		fprintf(stderr, "HOLDER_UNRESTORABLE: unknown kind '%s' (want cc, srq, wq or rwq)\n", kind);
+		fprintf(stderr, "HOLDER_UNRESTORABLE: unknown kind '%s' (want srq, wq or rwq)\n", kind);
 		return 2;
 	}
 
@@ -563,8 +555,6 @@ static void destroy_unrestorable(void)
 		ibv_destroy_cq(g_unr.cq);
 	if (g_unr.pd)
 		ibv_dealloc_pd(g_unr.pd);
-	if (g_unr.cc)
-		ibv_destroy_comp_channel(g_unr.cc);
 }
 
 int main(int argc, char **argv)

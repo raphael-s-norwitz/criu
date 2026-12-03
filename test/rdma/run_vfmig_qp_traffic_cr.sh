@@ -42,6 +42,14 @@
 #             the restored holder must read that event, for that QP,
 #             first. The --leave-running dump bounces the port, so the
 #             PORT_ERR and PORT_ACTIVE it queues follow, and nothing else.
+#   compch    two CQs on one completion channel: the main CQ with one event
+#             taken and acked and armed again, a second CQ with its event
+#             left queued, and an RTR QP whose COMM_EST was read. criu
+#             dump --leave-running must record the channel, the counters
+#             and the queued event; then migrate as above, and the
+#             restored holder must read the queued event, for the second
+#             CQ, and no other, and get the armed main CQ's event for a
+#             new completion.
 #   noasync   the holder closes the context's async event file. criu dump
 #             --leave-running must refuse it, naming the file, with no
 #             SAVE; the tasks keep running and the QP passes traffic.
@@ -87,7 +95,7 @@ IOVA_BITS="${IOVA_BITS:-0}"
 DEV_DIR="/dev/mlx5_vfmig"
 SRC_VF="${SRC_VF:-0}"
 DST_VF="${DST_VF:-1}"
-MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev noasync}"
+MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev compch noasync}"
 IP="${IP:-192.168.250.10}"
 MAC="${MAC:-02:00:00:fa:00:10}"
 WANT_HW="${VFMIG_CR_HW:-auto}"
@@ -254,7 +262,7 @@ command -v systemd-run >/dev/null 2>&1 || need_hw "systemd-run not found"
 PF_NET="$(ls "$PF_DEV/net" 2>/dev/null | head -1)"
 [[ -n "$PF_NET" ]] || need_hw "PF $PF has no netdev (needed to set the VF admin MAC)"
 for m in $MODES; do
-	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev|noasync) ;;
+	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev|compch|noasync) ;;
 	*) die "unknown mode '$m'" ;;
 	esac
 done
@@ -395,6 +403,33 @@ expect_queued_comm_est() {
 	note "dump peeked $QUEUED event(s): $(grep -aoE 'queued event [0-9]+: type [0-9]+' "$IMG/dump.log" | sed 's/queued event //' | paste -sd, -)"
 }
 
+# The dump captured the armed CQ with one event reported, the second CQ
+# with one queued, both on a channel, and the RTR QP with its COMM_EST
+# reported.
+expect_comp_channel_state() {
+	grep -qaE 'uobj DAG: CQ handle=[0-9]+ .* comp_channel_id=[1-9][0-9]* async_reported=0 comp_reported=1 async_queued=0 comp_queued=0$' \
+		"$IMG/dump.log" || { grep -a 'events: async_file_id' "$IMG/dump.log" >&2; fail "dump did not capture the armed CQ's reported event"; }
+	grep -qaE 'uobj DAG: CQ handle=[0-9]+ .* comp_channel_id=[1-9][0-9]* async_reported=0 comp_reported=0 async_queued=0 comp_queued=1$' \
+		"$IMG/dump.log" || { grep -a 'events: async_file_id' "$IMG/dump.log" >&2; fail "dump did not capture the second CQ's queued event"; }
+	grep -qaE 'uobj DAG: QP handle=[0-9]+ .* async_reported=1 comp_reported=0 async_queued=0 comp_queued=0$' \
+		"$IMG/dump.log" || { grep -a 'events: async_file_id' "$IMG/dump.log" >&2; fail "dump did not capture the RTR QP's reported COMM_EST"; }
+	grep -qaE 'Dumping infinibandevent .*: completion channel event_file_id [0-9]+' "$IMG/dump.log" \
+		|| { grep -a 'Dumping infinibandevent' "$IMG/dump.log" >&2; fail "dump did not dump the completion channel"; }
+	grep -aoE 'CQ handle=[0-9]+ .* comp_channel_id=[1-9].*' "$IMG/dump.log" | sed 's/^/  dump captured: /' 
+}
+
+# Firmware arm state of the restored channel-bound CQ, from mlx5 debugfs
+# on BDF $1 (read-only; each read is a QUERY_CQ): 9 armed, 6 solicited
+# only, 0xa fired. $2 says when, $3 what it should read.
+note_comp_channel_cq() {
+	local cqn st
+	cqn="$(grep -aoE 'RESTORE_CQ_UHW_PACK ufile_handle=[0-9]+ cqn=[0-9]+' "$IMG/restore.log" | head -1 | sed 's/.*cqn=//')"
+	[[ -n "$cqn" ]] || { note "channel CQ: no cqn in restore.log"; return 0; }
+	st="$(cat "/sys/kernel/debug/mlx5/$1/CQs/$(printf '0x%x' "$cqn")/state" 2>/dev/null \
+		|| cat "/sys/kernel/debug/mlx5/$1/CQs/$cqn/state" 2>/dev/null || echo '?')"
+	note "channel CQ cqn=$cqn on the destination $2: firmware state $st (want $3)"
+}
+
 run_mode() {
 	trap '[[ -n "${HOLDER_PID:-}" ]] && kill -KILL "$HOLDER_PID" 2>/dev/null; [[ -n "${RESTORED_PID:-}" ]] && kill -KILL "$RESTORED_PID" 2>/dev/null' EXIT
 	W="$WORKDIR/$MODE"
@@ -407,6 +442,7 @@ run_mode() {
 	HOLDER_EXTRA=""
 	[[ "$MODE" == rnrheld ]] && HOLDER_EXTRA=rnr-held
 	[[ "$MODE" == asyncev ]] && HOLDER_EXTRA=comm-est
+	[[ "$MODE" == compch ]] && HOLDER_EXTRA=comp-channel
 	[[ "$MODE" == noasync ]] && HOLDER_EXTRA=close-async
 	mkdir -p "$IMG"
 
@@ -481,6 +517,21 @@ run_mode() {
 		grep -qaE "RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_EVENTS\\($QUEUED events\\) ok" "$IMG/restore.log" \
 			|| { grep -a 'RESTORE_EVENTS' "$IMG/restore.log" >&2; fail "pie did not restore the queued event"; }
 		;;
+	compch)
+		IMG="$W/img.leaverun"
+		mkdir -p "$IMG"
+		dump 0 --leave-running
+		expect_comp_channel_state
+		IMG="$W/img"
+		dump 0
+		HOLDER_PID=""
+		expect_comp_channel_state
+		migrate_to_dest
+		grep -qaE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, comp_channel=1, comp_events_queued=1, ' \
+			"$IMG/restore.log" || { grep -a 'RESTORE_CQ' "$IMG/restore.log" >&2; fail "pie did not restore the second CQ on its channel with its queued event"; }
+		[[ "$(grep -acE 'RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, comp_channel=1, ' "$IMG/restore.log")" == 2 ]] \
+			|| { grep -a 'RESTORE_CQ' "$IMG/restore.log" >&2; fail "pie did not restore both CQs on the channel"; }
+		;;
 	noasync)
 		dump 1 --leave-running
 		out="$(grep -aoE 'the default async event file, event_file_id [0-9]+, has no fd in the dumped tree' "$IMG/dump.log")" \
@@ -544,8 +595,17 @@ migrate_to_dest() {
 	[[ -n "$out" ]] || fail "no drift-detection line for dest vf $DST_VF"
 	note "dest replays: ${out#*armed }"
 	[[ "$out" == *" frag_buf=0 "* ]] || fail "image carried mlx5e buffers: $out"
+	[[ "$MODE" == compch ]] && note_comp_channel_cq "$dbdf" "before traffic" "0x9, armed"
+	grep -E "mlx5_comp[0-9]+@pci:$dbdf" /proc/interrupts >"$W/irq.before" 2>/dev/null
 	out="$(holder_ask USR1 "$RESTORED_PID")"
+	grep -E "mlx5_comp[0-9]+@pci:$dbdf" /proc/interrupts >"$W/irq.after" 2>/dev/null
+	[[ "$MODE" == compch ]] && note_comp_channel_cq "$dbdf" "after the check" "0xa, fired"
 	note "restored QP (pid $RESTORED_PID, $dib): $out"
+	if [[ "$out" != OK && "$MODE" == compch ]]; then
+		note "dest completion interrupts that moved across the check:"
+		diff "$W/irq.before" "$W/irq.after" | sed -n 's/^> */    /p' | cut -c1-160
+		[[ -s "$W/irq.before" ]] || note "  (no mlx5_comp lines for $dbdf in /proc/interrupts)"
+	fi
 	[[ "$out" == OK ]] || fail "restored QP: $out"
 	out="$(holder_ask TERM "$RESTORED_PID")"
 	[[ "$out" == EXITED ]] || fail "restored holder on SIGTERM: $out (destroy waiting on an event count?)"
