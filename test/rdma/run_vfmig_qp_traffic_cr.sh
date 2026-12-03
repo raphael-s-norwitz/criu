@@ -36,6 +36,11 @@
 #             the QP, with no SAVE; the tasks keep running, the held send
 #             completes once its receive is posted, and the retried dump
 #             succeeds with the source QP passing traffic.
+#   asyncev   the holder leaves an IBV_EVENT_COMM_EST queued unread, for a
+#             QP left in RTR. criu dump --leave-running must carry it in
+#             the image and leave it queued; then migrate as above, and
+#             the restored holder must read that event, for that QP, and
+#             no other.
 #
 # Hardware-only; needs >= max(SRC_VF,DST_VF)+1 VFs and a PF netdev (for the
 # VF admin MAC). Self-skips to PASS when a precondition is missing; set
@@ -74,7 +79,7 @@ IOVA_BITS="${IOVA_BITS:-0}"
 DEV_DIR="/dev/mlx5_vfmig"
 SRC_VF="${SRC_VF:-0}"
 DST_VF="${DST_VF:-1}"
-MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld}"
+MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev}"
 IP="${IP:-192.168.250.10}"
 MAC="${MAC:-02:00:00:fa:00:10}"
 WANT_HW="${VFMIG_CR_HW:-auto}"
@@ -241,7 +246,7 @@ command -v systemd-run >/dev/null 2>&1 || need_hw "systemd-run not found"
 PF_NET="$(ls "$PF_DEV/net" 2>/dev/null | head -1)"
 [[ -n "$PF_NET" ]] || need_hw "PF $PF has no netdev (needed to set the VF admin MAC)"
 for m in $MODES; do
-	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld) ;; *) die "unknown mode '$m'" ;; esac
+	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev) ;; *) die "unknown mode '$m'" ;; esac
 done
 
 note "PF=$PF ($PF_NET) SRC_VF=$SRC_VF DST_VF=$DST_VF numvfs=$NUMVFS IP=$IP MAC=$MAC"
@@ -365,6 +370,16 @@ expect_source_back() {
 	[[ "$out" == OK ]] || fail "source QP: $out"
 }
 
+# The dump peeked exactly one queued event, a COMM_EST (4) for a QP.
+expect_queued_comm_est() {
+	local n
+	n="$(grep -acE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+:' "$IMG/dump.log")"
+	grep -qaE 'infinibandevent id 0x[0-9a-f]+: queued event 0: type 4 element 0x[0-9a-f]+ object type [1-9][0-9]* handle' \
+		"$IMG/dump.log" && [[ "$n" == 1 ]] \
+		|| { grep -a 'infinibandevent' "$IMG/dump.log" >&2; fail "dump did not peek one queued COMM_EST"; }
+	note "dump peeked: $(grep -aoE 'queued event 0: .*' "$IMG/dump.log")"
+}
+
 run_mode() {
 	trap '[[ -n "${HOLDER_PID:-}" ]] && kill -KILL "$HOLDER_PID" 2>/dev/null; [[ -n "${RESTORED_PID:-}" ]] && kill -KILL "$RESTORED_PID" 2>/dev/null' EXIT
 	W="$WORKDIR/$MODE"
@@ -376,6 +391,7 @@ run_mode() {
 	DUMP_ENV=()
 	HOLDER_EXTRA=""
 	[[ "$MODE" == rnrheld ]] && HOLDER_EXTRA=rnr-held
+	[[ "$MODE" == asyncev ]] && HOLDER_EXTRA=comm-est
 	mkdir -p "$IMG"
 
 	sect "[$MODE] source"
@@ -435,6 +451,19 @@ run_mode() {
 		dump 0 --leave-running
 		expect_saved
 		expect_source_back 1
+		;;
+	asyncev)
+		IMG="$W/img.leaverun"
+		mkdir -p "$IMG"
+		dump 0 --leave-running
+		expect_queued_comm_est
+		IMG="$W/img"
+		dump 0
+		HOLDER_PID=""
+		expect_queued_comm_est
+		migrate_to_dest
+		grep -qaE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_EVENTS\(1 events\) ok' "$IMG/restore.log" \
+			|| { grep -a 'RESTORE_EVENTS' "$IMG/restore.log" >&2; fail "pie did not restore the queued event"; }
 		;;
 	migrate)
 		dump 0

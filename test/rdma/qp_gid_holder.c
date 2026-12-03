@@ -4,23 +4,28 @@
  *
  * Self-loop RC QP holder for run_vfmig_qp_traffic_cr.sh.
  *
- *   qp_gid_holder <ibdev> <status_path> <sgid_index> [rnr-held]
+ *   qp_gid_holder <ibdev> <status_path> <sgid_index> [rnr-held|comm-est]
  *
  * Creates a PD, CQ and RC QP, connects the QP to itself through GID
  * <sgid_index> on port 1, and exchanges one zero-length SEND with itself
  * (no MR needed). With "rnr-held" it then posts one more SEND with no
  * receive for it, which RNR NAKs hold until SIGUSR1 posts one; the RNR
  * timer is the longest, 491 ms, so the held send sits rewound between
- * retries. Writes "READY" once that worked, then waits:
+ * retries. With "comm-est" it adds a CQ and two RC QPs, one left in RTR,
+ * and sends it one SEND from the other, which queues IBV_EVENT_COMM_EST
+ * for the RTR QP; the holder leaves it unread. Writes "READY" once that
+ * worked, then waits:
  *
  *   SIGUSR2  write "STATE <n>" (ibv_query_qp), touching nothing else
- *   SIGUSR1  check the QP is still RTS, then post the held send's receive
- *            and wait for both, or exchange another zero-length SEND;
- *            write "OK" or "FAIL: ..."
+ *   SIGUSR1  check the QP is still RTS; with "comm-est", read the async
+ *            event, which must be the only one and the RTR QP's COMM_EST;
+ *            then post the held send's receive and wait for both, or
+ *            exchange another zero-length SEND; write "OK" or "FAIL: ..."
  *   SIGTERM  exit
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -38,7 +43,7 @@ static struct ibv_cq *cq;
 static struct ibv_qp *qp;
 static const char *status_path;
 static volatile sig_atomic_t want_state, want_check, terminate;
-static int rnr_held;
+static int rnr_held, comm_est;
 
 static void status(const char *fmt, ...)
 {
@@ -54,7 +59,8 @@ static void status(const char *fmt, ...)
 	fclose(f);
 }
 
-static int connect_self(int sgid_index)
+/* Connect @q to QP @dest on this port through GID @sgid_index, up to RTR or RTS. */
+static int connect_qp(struct ibv_qp *q, uint32_t dest, int sgid_index, bool rts)
 {
 	struct ibv_qp_attr a;
 	union ibv_gid gid;
@@ -68,13 +74,13 @@ static int connect_self(int sgid_index)
 	a.qp_state = IBV_QPS_INIT;
 	a.port_num = 1;
 	a.qp_access_flags = IBV_ACCESS_LOCAL_WRITE;
-	if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
+	if (ibv_modify_qp(q, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
 		return fprintf(stderr, "INIT: %s\n", strerror(errno)), -1;
 
 	memset(&a, 0, sizeof(a));
 	a.qp_state = IBV_QPS_RTR;
 	a.path_mtu = IBV_MTU_1024;
-	a.dest_qp_num = qp->qp_num;
+	a.dest_qp_num = dest;
 	a.max_dest_rd_atomic = 1;
 	a.min_rnr_timer = rnr_held ? 31 : 12;
 	a.ah_attr.is_global = 1;
@@ -82,10 +88,12 @@ static int connect_self(int sgid_index)
 	a.ah_attr.grh.sgid_index = sgid_index;
 	a.ah_attr.grh.hop_limit = 64;
 	a.ah_attr.port_num = 1;
-	if (ibv_modify_qp(qp, &a,
+	if (ibv_modify_qp(q, &a,
 			  IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
 				  IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER))
 		return fprintf(stderr, "RTR: %s\n", strerror(errno)), -1;
+	if (!rts)
+		return 0;
 
 	memset(&a, 0, sizeof(a));
 	a.qp_state = IBV_QPS_RTS;
@@ -93,21 +101,112 @@ static int connect_self(int sgid_index)
 	a.retry_cnt = 7;
 	a.rnr_retry = 7;
 	a.max_rd_atomic = 1;
-	if (ibv_modify_qp(qp, &a,
+	if (ibv_modify_qp(q, &a,
 			  IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
 				  IBV_QP_MAX_QP_RD_ATOMIC))
 		return fprintf(stderr, "RTS: %s\n", strerror(errno)), -1;
 	return 0;
 }
 
-static int qp_state(void)
+static int qp_state_of(struct ibv_qp *q)
 {
 	struct ibv_qp_attr a = {};
 	struct ibv_qp_init_attr ia = {};
 
-	if (ibv_query_qp(qp, &a, IBV_QP_STATE, &ia))
+	if (ibv_query_qp(q, &a, IBV_QP_STATE, &ia))
 		return -errno;
 	return a.qp_state;
+}
+
+static int qp_state(void)
+{
+	return qp_state_of(qp);
+}
+
+/* Wait up to @ms for the async event file to have an event, reading none. */
+static bool async_event_ready(int ms)
+{
+	struct pollfd p = { .fd = ctx->async_fd, .events = POLLIN };
+
+	return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+/*
+ * QP @est_rx, left in RTR, receives one zero-length SEND from @est_tx in
+ * RTS. The first packet to reach a QP in RTR raises IBV_EVENT_COMM_EST
+ * for it, which stays queued until SIGUSR1 reads it.
+ */
+static struct ibv_qp *est_rx, *est_tx;
+static struct ibv_cq *est_cq;
+
+static int raise_comm_est(int sgid_index, char *msg, size_t len)
+{
+	struct ibv_qp_init_attr qia = {
+		.qp_type = IBV_QPT_RC,
+		.cap = { .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 },
+	};
+	struct ibv_recv_wr rwr = { .wr_id = 1 }, *brw;
+	struct ibv_send_wr swr = { .wr_id = 2, .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED }, *bsw;
+	struct ibv_wc wc[2];
+	struct timespec t0, t;
+	int got = 0, n, i;
+
+	est_cq = ibv_create_cq(ctx, 4, NULL, NULL, 0);
+	if (!est_cq)
+		return snprintf(msg, len, "FAIL: comm-est cq: %s", strerror(errno)), -1;
+	qia.send_cq = qia.recv_cq = est_cq;
+	est_rx = ibv_create_qp(pd, &qia);
+	est_tx = est_rx ? ibv_create_qp(pd, &qia) : NULL;
+	if (!est_tx)
+		return snprintf(msg, len, "FAIL: comm-est qps: %s", strerror(errno)), -1;
+	if (connect_qp(est_rx, est_tx->qp_num, sgid_index, false) ||
+	    connect_qp(est_tx, est_rx->qp_num, sgid_index, true))
+		return snprintf(msg, len, "FAIL: comm-est connect"), -1;
+	if (ibv_post_recv(est_rx, &rwr, &brw) || ibv_post_send(est_tx, &swr, &bsw))
+		return snprintf(msg, len, "FAIL: comm-est post: %s", strerror(errno)), -1;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (got < 2) {
+		n = ibv_poll_cq(est_cq, 2 - got, wc + got);
+		if (n < 0)
+			return snprintf(msg, len, "FAIL: comm-est poll_cq: %d", n), -1;
+		got += n;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		if (got < 2 && t.tv_sec - t0.tv_sec > 10)
+			return snprintf(msg, len, "FAIL: comm-est: %d of 2 completions after 10s", got), -1;
+	}
+	for (i = 0; i < 2; i++)
+		if (wc[i].status != IBV_WC_SUCCESS)
+			return snprintf(msg, len, "FAIL: comm-est wr_id %lu: %s", (unsigned long)wc[i].wr_id,
+					ibv_wc_status_str(wc[i].status)),
+			       -1;
+	if (!async_event_ready(5000))
+		return snprintf(msg, len, "FAIL: no async event after the RTR QP received"), -1;
+	return 0;
+}
+
+/* The COMM_EST raised before the dump must be the only event, for est_rx. */
+static int read_comm_est(char *msg, size_t len)
+{
+	struct ibv_async_event e;
+	int st;
+
+	if (!async_event_ready(5000))
+		return snprintf(msg, len, "FAIL: no async event queued"), -1;
+	if (ibv_get_async_event(ctx, &e))
+		return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
+	ibv_ack_async_event(&e);
+	if (e.event_type != IBV_EVENT_COMM_EST || e.element.qp != est_rx)
+		return snprintf(msg, len, "FAIL: event %s for %p, want %s for the RTR QP %p",
+				ibv_event_type_str(e.event_type), (void *)e.element.qp,
+				ibv_event_type_str(IBV_EVENT_COMM_EST), (void *)est_rx),
+		       -1;
+	if (async_event_ready(0))
+		return snprintf(msg, len, "FAIL: a second async event is queued"), -1;
+	st = qp_state_of(est_rx);
+	if (st != IBV_QPS_RTR)
+		return snprintf(msg, len, "FAIL: RTR QP state %d after restore", st), -1;
+	return 0;
 }
 
 /*
@@ -173,8 +272,10 @@ int main(int argc, char **argv)
 
 	if (argc == 5 && !strcmp(argv[4], "rnr-held"))
 		rnr_held = 1;
+	else if (argc == 5 && !strcmp(argv[4], "comm-est"))
+		comm_est = 1;
 	else if (argc != 4)
-		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index> [rnr-held]\n", argv[0]), 2;
+		return fprintf(stderr, "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est]\n", argv[0]), 2;
 	status_path = argv[2];
 
 	list = ibv_get_device_list(&n);
@@ -196,7 +297,7 @@ int main(int argc, char **argv)
 	}
 	if (!qp)
 		return fprintf(stderr, "pd/cq/qp: %s\n", strerror(errno)), 2;
-	if (connect_self(atoi(argv[3])))
+	if (connect_qp(qp, qp->qp_num, atoi(argv[3]), true))
 		return 2;
 	if (exchange(msg, sizeof(msg))) {
 		fprintf(stderr, "pre-dump exchange: %s\n", msg);
@@ -205,6 +306,11 @@ int main(int argc, char **argv)
 	}
 	if (rnr_held && post(false, true, msg, sizeof(msg))) {
 		fprintf(stderr, "held send: %s\n", msg);
+		status("%s (before dump)", msg);
+		return 2;
+	}
+	if (comm_est && raise_comm_est(atoi(argv[3]), msg, sizeof(msg))) {
+		fprintf(stderr, "comm-est: %s\n", msg);
 		status("%s (before dump)", msg);
 		return 2;
 	}
@@ -239,15 +345,24 @@ int main(int argc, char **argv)
 			st = qp_state();
 			if (st != IBV_QPS_RTS)
 				status("FAIL: QP state %d, want RTS (%d)", st, IBV_QPS_RTS);
+			else if (comm_est && read_comm_est(msg, sizeof(msg)))
+				status("%s", msg);
 			else if (post(true, !rnr_held, msg, sizeof(msg)))
 				status("%s", msg);
 			else
 				status("OK");
 			rnr_held = 0;
+			comm_est = 0;
 		}
 		if (!terminate && !want_state && !want_check)
 			sigsuspend(&wait);
 	}
+	if (est_tx)
+		ibv_destroy_qp(est_tx);
+	if (est_rx)
+		ibv_destroy_qp(est_rx);
+	if (est_cq)
+		ibv_destroy_cq(est_cq);
 	ibv_destroy_qp(qp);
 	ibv_destroy_cq(cq);
 	ibv_dealloc_pd(pd);
