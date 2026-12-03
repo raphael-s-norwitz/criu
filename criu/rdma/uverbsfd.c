@@ -9,6 +9,7 @@
 #include <rdma/rdma_user_ioctl_cmds.h>
 #include <rdma/ib_user_ioctl_cmds.h>
 #include <rdma/ib_user_ioctl_verbs.h>
+#include <rdma/ib_user_verbs.h>
 
 #include "common/compiler.h"
 #include "imgset.h"
@@ -293,6 +294,25 @@ static int uverbs_hold_fd(int fd)
 	return held;
 }
 
+/* Create a completion channel with IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL, which only the write() path has. */
+static int ib_uverbs_create_comp_channel_write(int cmd_fd, int *fd_out)
+{
+	struct {
+		struct ib_uverbs_cmd_hdr hdr;
+		struct ib_uverbs_create_comp_channel cmd;
+	} req = {};
+	struct ib_uverbs_create_comp_channel_resp resp = {};
+
+	req.hdr.command = IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL;
+	req.hdr.in_words = sizeof(req) / 4;
+	req.hdr.out_words = sizeof(resp) / 4;
+	req.cmd.response = (uintptr_t)&resp;
+	if (write(cmd_fd, &req, sizeof(req)) != sizeof(req))
+		return -errno;
+	*fd_out = resp.fd;
+	return 0;
+}
+
 static bool uverbs_event_file_of(const UverbsEventFileEntry *e, const UverbsFileEntry *uvfe)
 {
 	return e->has_ctxn && e->ctxn == uvfe->ctxn && e->ib_dev && !strcmp(e->ib_dev, uvfe->ib_dev);
@@ -303,35 +323,41 @@ static bool uverbs_event_file_is_comp(const UverbsEventFileEntry *e)
 	return e->kind == UVERBS_EVENT_FILE_KIND__UVEF_COMP_CHANNEL;
 }
 
-/* Create async event file @a on the context on @cmd_fd and hold its fd for the file engine. */
+/* Create event file @a on the context on @cmd_fd and hold its fd for the file engine. */
 static int uverbs_alloc_event_file(const UverbsFileEntry *uvfe, int cmd_fd, struct uverbsasyncevfd_file_info *a)
 {
 	const UverbsEventFileEntry *e = a->uvaefe;
+	bool comp = uverbs_event_file_is_comp(e);
 	int fd = -1, ret;
 
-	ret = ib_uverbs_alloc_async_event_fd_ioctl(cmd_fd, uvfe->driver_id, &fd);
+	if (comp)
+		ret = ib_uverbs_create_comp_channel_write(cmd_fd, &fd);
+	else
+		ret = ib_uverbs_alloc_async_event_fd_ioctl(cmd_fd, uvfe->driver_id, &fd);
 	if (ret) {
-		pr_err("uverbsfd id %#x: ASYNC_EVENT_ALLOC for event file id %#x failed: %s\n", uvfe->id, e->id,
-		       strerror(-ret));
+		pr_err("uverbsfd id %#x: %s for event file id %#x failed: %s\n", uvfe->id,
+		       comp ? "CREATE_COMP_CHANNEL" : "ASYNC_EVENT_ALLOC", e->id, strerror(-ret));
 		return -1;
 	}
 	a->held_fd = uverbs_hold_fd(fd);
 	if (a->held_fd < 0)
 		return -1;
 
-	pr_info("uverbsfd id %#x ibdev=%s ctxn %u: async event file id %#x (event_file_id %u%s) created, held at fd "
-		"%d\n",
-		uvfe->id, uvfe->ib_dev, uvfe->ctxn, e->id, e->event_file_id, e->is_default ? ", the default" : "",
-		a->held_fd);
+	pr_info("uverbsfd id %#x ibdev=%s ctxn %u: %s id %#x (event_file_id %u%s) created, held at fd %d\n", uvfe->id,
+		uvfe->ib_dev, uvfe->ctxn, comp ? "completion channel" : "async event file", e->id, e->event_file_id,
+		e->is_default ? ", the default" : "", a->held_fd);
+	if (comp)
+		return 0;
 	return rdma_queue_restore_events(cmd_fd, a->held_fd, uvfe->id, uvfe->driver_id, e->queued, e->n_queued);
 }
 
 /*
- * Create the context's async event files before any of its objects. The
- * default goes first: a context's first async file becomes its default,
- * where RESTORE_CQ and RESTORE_QP without EVENT_FD, and objects created
- * later through the write() commands, report. The plugin's GET_CONTEXT
- * created none. Each fd is held until the file engine opens that entry.
+ * Create the context's event files before any of its objects, which
+ * RESTORE_CQ and RESTORE_QP bind to them. The default async event file
+ * goes first: a context's first async file becomes its default, where
+ * objects created later through the write() commands report. The
+ * plugin's GET_CONTEXT created none. Each fd is held until the file
+ * engine opens that entry.
  */
 static int uverbs_alloc_event_files(struct uverbsfd_file_info *ui, int cmd_fd)
 {
@@ -339,6 +365,7 @@ static int uverbs_alloc_event_files(struct uverbsfd_file_info *ui, int cmd_fd)
 	struct uverbsasyncevfd_file_info *a, *b, *def = NULL;
 	bool any_async = false;
 	uint32_t def_id;
+	int pass;
 
 	if (!uvfe->has_default_async_file_id) {
 		pr_err("uverbsfd id %#x: image lacks the context's default async event file; re-dump with current "
@@ -374,11 +401,8 @@ static int uverbs_alloc_event_files(struct uverbsfd_file_info *ui, int cmd_fd)
 				return -1;
 			}
 		}
-		if (uverbs_event_file_is_comp(e)) {
-			pr_err("uverbsfd id %#x: event file id %#x is a completion channel, which is not restored yet\n",
-			       uvfe->id, e->id);
-			return -1;
-		}
+		if (uverbs_event_file_is_comp(e))
+			continue;
 		if (!!e->is_default != (e->event_file_id == def_id)) {
 			pr_err("uverbsfd id %#x: async event file id %#x (event_file_id %u) is%s marked default, but the "
 			       "context's default is event_file_id %u\n",
@@ -401,14 +425,17 @@ static int uverbs_alloc_event_files(struct uverbsfd_file_info *ui, int cmd_fd)
 		return -1;
 	}
 
-	/* The default, then the other async event files. */
+	/* The default, then the other async event files, then the channels. */
 	if (def && uverbs_alloc_event_file(uvfe, cmd_fd, def))
 		return -1;
-	list_for_each_entry(a, &uverbs_collected_async_files, link) {
-		if (a == def || !uverbs_event_file_of(a->uvaefe, uvfe))
-			continue;
-		if (uverbs_alloc_event_file(uvfe, cmd_fd, a))
-			return -1;
+	for (pass = 0; pass < 2; pass++) {
+		list_for_each_entry(a, &uverbs_collected_async_files, link) {
+			if (a == def || !uverbs_event_file_of(a->uvaefe, uvfe) ||
+			    uverbs_event_file_is_comp(a->uvaefe) != pass)
+				continue;
+			if (uverbs_alloc_event_file(uvfe, cmd_fd, a))
+				return -1;
+		}
 	}
 	return 0;
 }
@@ -516,8 +543,6 @@ static const struct {
 	const char *name;
 	const char *reason;
 } rdma_unrestorable_objs[] = {
-	{ UVERBS_OBJECT_COMP_CHANNEL, "completion channel",
-	  "completion channels are not restored yet; RESTORE_CQ rejects a channel-bound CQ" },
 	{ UVERBS_OBJECT_SRQ, "SRQ", "there is no RESTORE_SRQ, and a QP on an SRQ cannot be restored either" },
 	{ UVERBS_OBJECT_WQ, "WQ", "there is no RESTORE_WQ" },
 	{ UVERBS_OBJECT_RWQ_IND_TBL, "RWQ indirection table", "it only exists with WQs, which are not restored" },

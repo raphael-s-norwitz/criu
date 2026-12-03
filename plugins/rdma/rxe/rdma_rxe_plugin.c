@@ -818,6 +818,14 @@ static int rdma_rxe_plugin_dump_uobj_cq(const char *ibdev, uint32_t kernel_drive
 	(void)kernel_driver_id;
 	(void)pid;
 
+	/* rxe keeps a CQ's arm state (cq->notify) in software, and RESTORE_CQ does not carry it. */
+	if (cq_attrs->comp_channel_id) {
+		pr_err("rxe: dump_uobj_cq: CQ handle=%u on ibdev=%s is on a completion channel; refusing to dump: "
+		       "an armed rxe CQ would not raise its next event after restore\n",
+		       ufile_handle, ibdev);
+		return -EOPNOTSUPP;
+	}
+
 	cqe_img = malloc(RXE_CQ_IMAGE_CAP_LOCAL);
 	if (!cqe_img) {
 		pr_err("rxe: dump_uobj_cq: out of memory for CQE image buffer (handle=%u)\n", ufile_handle);

@@ -165,10 +165,7 @@ message rdma_mr_attrs {
  * ring vm_pgoff) is NOT a field here -- it lives in the per-uobj
  * entry-level @plugin_blob, packed by the per-driver plugin's
  * RDMA_DUMP_UOBJ_CQ hook and re-shaped into the RESTORE_CQ UHW at
- * restore. comp_channel binding is out of v0 scope: a CQ bound to a
- * completion channel is rejected at dump time (the kernel RESTORE_CQ
- * hard-rejects COMP_CHANNEL), so the same shape covers "no channel"
- * uniformly.
+ * restore.
  *
  * Field provenance (rxe v0):
  *   cqe_count     NLDEV fill_res_cq_entry (RES_CQE; always present).

@@ -1016,10 +1016,12 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 #define UVERBS_ATTR_RESTORE_CQ_USER_HANDLE 2
 #define UVERBS_ATTR_RESTORE_CQ_COMP_VECTOR 3
 #define UVERBS_ATTR_RESTORE_CQ_FLAGS	   4
+#define UVERBS_ATTR_RESTORE_CQ_COMP_CHANNEL 5
 #define UVERBS_ATTR_RESTORE_CQ_EVENT_FD	   6
 #define UVERBS_ATTR_RESTORE_CQ_RESP_CQE	   7
 #define UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_REPORTED  8
 #define UVERBS_ATTR_RESTORE_CQ_ASYNC_EVENTS_REPORTED 9
+#define UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_QUEUED    10
 #endif
 
 /*
@@ -1292,6 +1294,19 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 	cmd.attrs[n].data = r->comp_events_reported;
 	n++;
 
+	if (r->comp_fd >= 0) {
+		cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_COMP_CHANNEL;
+		cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+		cmd.attrs[n].data = r->comp_fd;
+		n++;
+
+		cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_CQ_COMP_EVENTS_QUEUED;
+		cmd.attrs[n].len = sizeof(uint32_t);
+		cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+		cmd.attrs[n].data = r->comp_events_queued;
+		n++;
+	}
+
 	/*
 	 * Driver-private UHW_IN, packed master-side by the owning plugin's
 	 * RDMA_RESTORE_UOBJ_CQ_UHW_PACK hook and carried inline in the pie
@@ -1312,6 +1327,8 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 	ret = sys_ioctl(r->cmd_fd, RDMA_VERBS_IOCTL, (unsigned long)&cmd);
 	sys_close(r->cmd_fd);
 	sys_close(r->async_fd);
+	if (r->comp_fd >= 0)
+		sys_close(r->comp_fd);
 	if (ret < 0) {
 		pr_err("RDMA: ufile_id=%x RESTORE_CQ(target_handle=%u, cqe=%u, comp_vector=%u, flags=%x, "
 		       "driver_id=%u) failed: %d\n",
@@ -1319,8 +1336,10 @@ static int restore_rdma_cq(struct rst_rdma_cq *r)
 		return -1;
 	}
 
-	pr_info("RDMA: ufile_id=%x RESTORE_CQ(target_handle=%u, cqe=%u, driver_id=%u) ok\n", r->ufile_id,
-		r->target_handle, resp_cqe, r->kernel_driver_id);
+	pr_info("RDMA: ufile_id=%x RESTORE_CQ(target_handle=%u, cqe=%u, comp_channel=%u, comp_events_queued=%u, "
+		"driver_id=%u) ok\n",
+		r->ufile_id, r->target_handle, resp_cqe, r->comp_fd >= 0, r->comp_fd >= 0 ? r->comp_events_queued : 0,
+		r->kernel_driver_id);
 	return 0;
 }
 
