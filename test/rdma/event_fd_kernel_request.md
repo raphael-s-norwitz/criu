@@ -9,13 +9,16 @@ which defines the kernel ABI: fdinfo identity, `UVERBS_OBJECT_CHECKPOINT`
 queries, the new RESTORE_CQ / RESTORE_QP inputs, async event peek and
 re-queue, and the mlx5 replay of early completion EQEs.
 
-Trees: kernel `criu-rdma-7.2-ofed-devel` at b14689dae8fe (phase 1
-landed by 00dbd1f0a07b), CRIU
-`criu-rdma-7.2-ofed-devel` at a781ca37a.
+Trees: kernel `criu-rdma-7.2-ofed-devel` at 6078fc06d511 (phase 1
+landed by 86a952fd0504; phase 2 by ef0de188b5b6 and 4d7b132449dc; the
+RNR-held send state in VFMIG_QUERY_QP by 887fe97ceea8), CRIU
+`criu-rdma-7.2-ofed-devel` at 2d1932f93.
 
-Scope is mlx5 vfmig. rxe takes the core changes (S1's ioctl
-GET_CONTEXT and default async file, S4's refusals) and keeps refusing
-completion channels at dump.
+Every stage below is implemented. Scope is mlx5 vfmig. rxe takes the
+core changes (S1's ioctl GET_CONTEXT and default async file, S4's
+refusals, P1's event file binding) but refuses a CQ on a completion
+channel at dump: rxe's RESTORE_CQ does not carry the CQ's arm state
+(`cq->notify`), so a restored armed CQ would never fire.
 
 ## Stages
 
@@ -28,11 +31,11 @@ completion channels at dump.
 | P1 | phase 1 | fill and use the schema: classify event files, bind channels and async files at restore, seed counters, carry queued completion events |
 | P2 | phase 2 | carry queued async events (peek and re-queue) |
 
-S1 to S4 can land before the kernel phase 1. Each is useful on its own:
-S1 fixes event delivery for restored objects today, and S2 fixes
+S1 to S4 did not need the kernel phase 1. Each is useful on its own:
+S1 fixes event delivery for restored objects, and S2 fixes
 multi-device processes.
 
-## How the code fits today
+## How the code fitted before these stages
 
 ### Dump
 
@@ -146,23 +149,22 @@ The entry's owner must be the process that opens the context; an image
 where another task owns it is refused, since the FD would be in the
 wrong process.
 
-Until P1 fills `is_default`, an image has no way to say which async
-file is the default. S1 then uses the rule that holds for every
+Before P1 filled `is_default`, an image had no way to say which async
+file is the default, and S1 used the rule that holds for every
 rdma-core process (see "Assumptions"): a context with exactly one async
 file treats it as the default, and a context with more than one is
 refused at dump, naming the files. A context with none restores with no
 default async file; it can hold no CQ or QP, since those are refused at
 dump.
 
-Not caught until P1: an object whose async file exists but has no FD in
-the dumped tree, such as the hidden default of a context restored by an
-older CRIU. The image then has no async file for the context, and
-restore fails in RESTORE_CQ or RESTORE_QP.
+P1 replaced that rule with the kernel's `default` flag, and catches an
+object whose async file exists but has no FD in the dumped tree, such as
+the hidden default of a context restored by an older CRIU.
 
 ### Effect
 
-Restored CQs and QPs, still restored without `EVENT_FD` until P1, now
-fall back to the async file the process reads. Their events carry the
+Restored CQs and QPs, restored without `EVENT_FD` until P1, fell back
+to the async file the process reads. Their events carry the
 source `user_handle`, so rdma-core's `ibv_get_async_event` and
 `ibv_ack_async_event` find the right `struct ibv_cq` / `ibv_qp`. With
 the old `user_handle = 0` on CQs, a CQ event would have reached the
@@ -192,12 +194,9 @@ FD is refused at dump (kernel design, "Event files with no FD").
 - The plugin's open and resume hooks match restored contexts on
   (source ibdev, ctxn), not ctxn alone.
 
-At dump, an event file's fdinfo gives only `ctxn`. Until the kernel
-adds a device identifier there (see "Asks for the kernel agent"), the
-dump takes the ibdev of the only captured context with that ctxn. If
-several ibdevs have one, it takes the only one in the event file's own
-task. If that is still ambiguous, or no context matches, the dump
-fails.
+At dump, an event file's fdinfo names its device (`ibdev`, ask 1), and
+the dump requires it. An earlier fallback that guessed the device from
+the captured contexts with the same ctxn is gone.
 
 ### Open every restore context of a VF before closing any
 
@@ -306,13 +305,12 @@ instead, or keep both and refuse a mismatch.
 
 ## S4: dump refusals for SRQs and WQs
 
-The completion-channel precheck generalises to a table of object types
+The completion-channel precheck generalised to a table of object types
 the restore cannot reproduce, each counted with `INFO_HANDLES` on the
 context, before the suspend:
 
 | object | refusal reason |
 |--------|----------------|
-| `UVERBS_OBJECT_COMP_CHANNEL` | until P1 |
 | `UVERBS_OBJECT_SRQ` | no RESTORE_SRQ; a QP on an SRQ cannot be restored either |
 | `UVERBS_OBJECT_WQ` | no RESTORE_WQ; raw packet QPs are not planned |
 | `UVERBS_OBJECT_RWQ_IND_TBL` | only exists with WQs |
@@ -345,60 +343,68 @@ restores itself (mlx5 dynamic UARs).
 
 ### Dump
 
+**Before the suspend,** the capture pass already runs
+`CHECKPOINT_QUERY_EVENTS` per CQ and QP (S1's `user_handle` and
+`async_file_id` check). The CQ and QP capture callbacks now copy the
+file IDs and counters into the attrs the driver hook sees, which is
+how rxe spots a channel-bound CQ.
+
 **After the suspend,** in a new pass `rdma_capture_event_state()` that
 runs right after `rdma_suspend_captured_ibdevs()`, on the cdev FDs the
 capture pass already holds:
 
-- `CHECKPOINT_QUERY_CONTEXT` per context: `default_async_file_id`.
+- `CHECKPOINT_QUERY_DEFAULT_ASYNC` per context: `default_async_file_id`.
 - `CHECKPOINT_QUERY_EVENTS` per captured CQ and QP: `user_handle`, the
   file IDs, the counters and the queued counts, stored on the captured
   entries before `rdma_emit_uobj_dag()` writes them.
 
 These are software-only, so they work on a suspended VF. They have to
-run after the suspend because the counters and queued counts keep
-changing until then.
+run after the suspend because the queued counts keep changing until
+then. Each CQ and QP logs its result (`uobj DAG: CQ handle=... events:
+async_file_id=... comp_queued=...`).
 
 **In `dump_one_task()`,** `dump_async_eventfile()` reads the new fdinfo
-lines (`type`, `event_file_id`, `default`, `events_queued`) and fills
-`kind`, `event_file_id` and `is_default`. `events_queued` is only
+lines (`type`, `event_file_id`, `default`, `ibdev`) and fills `kind`,
+`event_file_id`, `is_default` and `ib_dev`; each is required. It also
+notes the file on its context's dump record. `events_queued` is only
 logged; the kernel design calls it diagnostic.
 
 **At emit,** before writing anything, a cross-check over everything
-captured. Any of these refuses the dump:
+captured refuses the dump, reporting every case, when the context's
+default async file, or the async file or channel a CQ or QP names, has
+no FD in the dumped tree. The error names the file ID, the object, the
+ibdev and the ctxn. A refusal at this point is after the suspend, so it
+goes through the existing rollback of the held ibdevs, and the process
+resumes with its queues intact (nothing was dequeued).
 
-- an event file ID that a CQ, a QP or the context default names, and no
-  dumped FD carries;
-- a CQ or QP with `async_file_id` 0;
-- an async file with queued async events (until P2): the sum of the
-  per-object `async_events_queued` for objects on it;
-- an event file held by a task other than the one holding its context's
-  command FD (the PIE can only pass FDs of its own task; see restore).
+Two checks from the first draft live elsewhere. A CQ or QP with
+`async_file_id` 0 is refused before the suspend (S1). An event file
+held by a task other than the one opening its context is refused at
+restore, where the file's owner is known.
 
-The error names the file ID, the objects that use it, the ibdev and the
-ctxn. A refusal at this point is after the suspend, so it goes through
-the existing rollback of the held ibdevs, and the process resumes with
-its queues intact (nothing was dequeued).
-
-The completion-channel row leaves S4's precheck table.
+The completion-channel row left S4's precheck table.
 
 ### Restore
 
-1. `uverbsfd_open()`: plugin ioctl GET_CONTEXT (S1), then core allocates
-   the default async file (S1).
-2. The file engine opens the remaining event files of the context,
-   found by (`ib_dev`, `ctxn`) (S2). Async: `ASYNC_EVENT_ALLOC`.
-   Channel: the write command `IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL`
-   on the command FD. Each records its restored FD under (context,
-   `event_file_id`).
+1. `uverbsfd_open()`: plugin ioctl GET_CONTEXT (S1), then core creates
+   every event file of the context, found by (`ib_dev`, `ctxn`) (S2):
+   the default async file first (S1), then the other async files with
+   `ASYNC_EVENT_ALLOC`, then the channels with the write command
+   `IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL` on the command FD. It holds
+   each FD under (context, `event_file_id`), and the file engine later
+   hands that FD back when it opens the entry. The image must name the
+   default, each `event_file_id` once, and `is_default` on the default
+   only.
 3. `rdma_prepare_rdma_cqs()` / `_qps()`, in the task before the PIE:
    resolve each CQ's `async_file_id` and `comp_channel_id`, and each
    QP's `async_file_id`, to restored FDs, dup them as is done for the
    command FD, and put the dups and the counters in `struct rst_rdma_cq`
    / `rst_rdma_qp`.
-4. PIE: RESTORE_CQ with `USER_HANDLE`, `EVENT_FD`, `COMP_CHANNEL`,
-   `COMP_EVENTS_REPORTED`, `ASYNC_EVENTS_REPORTED` and
-   `COMP_EVENTS_QUEUED`; RESTORE_QP with `EVENT_FD` and
-   `ASYNC_EVENTS_REPORTED`. Close the dups afterwards.
+4. PIE: RESTORE_CQ with `USER_HANDLE`, `EVENT_FD`,
+   `COMP_EVENTS_REPORTED` and `ASYNC_EVENTS_REPORTED`, plus
+   `COMP_CHANNEL` and `COMP_EVENTS_QUEUED` for a CQ on a channel;
+   RESTORE_QP with `EVENT_FD` and `ASYNC_EVENTS_REPORTED`. Close the
+   dups afterwards. rxe issues the same verbs master-side, with no dups.
 5. RESUME_IBDEV lifts the RX fence, as today.
 
 Every object passes `EVENT_FD` explicitly. The kernel's refusal of a
@@ -409,15 +415,15 @@ The order of channel and non-default async allocation does not matter
 to the kernel. Only the default has to come first, and S1 guarantees
 that.
 
-`rdma_uobj.proto`'s comment that channels are rejected at dump goes,
-and `uobj_restore.c`'s UAPI shim gains the new attribute IDs.
+`rdma_uobj.proto`'s comment that channels are rejected at dump is gone,
+and the UAPI shims in `uobj_restore.c` and the PIE have the new
+attribute IDs.
 
 ## P2: queued async events
 
-- **Dump,** in `rdma_capture_event_state()`: `CHECKPOINT_PEEK_EVENTS`
-  per async file, retried with a larger buffer if the returned total is
-  larger, into `uverbs_event_file_entry.queued`. The emit-time refusal
-  for queued async events goes.
+- **Dump,** in `dump_async_eventfile()`: `CHECKPOINT_PEEK_EVENTS` per
+  async file, retried with a larger buffer if the returned total is
+  larger, into `uverbs_event_file_entry.queued`.
 - **Restore,** in the PIE after every RESTORE_CQ and RESTORE_QP of the
   context: `RESTORE_EVENTS` per async file with entries. The kernel
   inserts them at the head of the queue, ahead of anything the
@@ -463,30 +469,38 @@ Hardware gates (`test/rdma`):
   - `MODE=one_vf`: two contexts on one VF; the dump fails before SAVE
     and the holder keeps working.
 - **S4 refusals** (`run_vfmig_unrestorable_cr.sh`; the holder's
-  `HOLDER_UNRESTORABLE=cc|srq|wq|rwq`): one holder per kind on one VF.
+  `HOLDER_UNRESTORABLE=srq|wq|rwq`): one holder per kind on one VF.
   The dump fails naming the type, before any suspend or SAVE, and the
   holder keeps working. A kind the VF cannot create is reported and
   skipped.
-- **P1:**
-  - a CQ armed on a channel; after restore, one send completes and
-    `ibv_get_cq_event()` returns that CQ;
-  - a completion event left unread at dump is the first
-    `ibv_get_cq_event()` after restore;
-  - `ibv_destroy_cq` and `ibv_destroy_qp` return after restore on
-    objects that had events before the dump;
-  - refusal: a holder that closes its default async FD; the dump fails
-    with the file ID named, and the process keeps running;
-  - chained: dump, restore, dump again, restore again; IDs reassigned
-    and counters still correct.
-- **P2:** a QP event left unread at dump is read after restore, ahead
-  of any event raised on the destination.
+- **P1** (`run_vfmig_qp_traffic_cr.sh`):
+  - `MODES=compch` (`qp_gid_holder comp-channel`): two CQs on one
+    channel, one with an event taken and acked and armed again, the
+    other with its event left unread, and an RTR QP whose COMM_EST was
+    read. The dump must log the channel and the counters; after restore
+    the unread event is the only one, and a new completion fires the
+    armed CQ. One CQ cannot be both armed and holding an unread event:
+    libmlx5 advances its arm sequence number only in
+    `ibv_get_cq_event()`, and firmware ignores an arm with a stale one,
+    leaving the CQ fired (`cqc.st` 0xa). The gate logs the armed CQ's
+    `cqc.st` from debugfs before and after the traffic;
+  - every restored holder must exit on SIGTERM, so `ibv_destroy_cq`
+    and `ibv_destroy_qp` return on objects that had events before the
+    dump;
+  - `MODES=noasync` (`qp_gid_holder close-async`): the holder closes
+    its default async FD; the dump fails with the file ID named, and
+    the process keeps running;
+  - not yet: chained dump, restore, dump again, restore again, with IDs
+    reassigned and counters still correct.
+- **P2** (`MODES=asyncev`): a QP event left unread at dump is read
+  after restore.
 - **Kernel's CQ arm-state harness:** the holder needs CQs in the armed,
   solicited, fired and never-armed states, held until the dump.
   `uverbs_ctx_holder` grows those modes for the kernel agent's script.
 
 ## Asks for the kernel agent
 
-Status at kernel 00dbd1f0a07b: asks 1 and 3 landed with phase 1
+Status at kernel 6078fc06d511: asks 1 and 3 landed with phase 1
 (0c68ae533dff, 5abb74ebcfd5, caa71e2ba20f). Ask 4 landed as
 `user_handle` in core `CHECKPOINT_QUERY_EVENTS` instead of per driver,
 which S1 uses; the per-driver attributes are not needed. Ask 2 is open.
@@ -497,9 +511,8 @@ which S1 uses; the per-driver attributes are not needed. Ask 2 is open.
    with the same `ctxn`, and fdinfo cannot say which context each
    belongs to. The uverbs cdev's device comes from its `rdev`; anon
    event files have none. All three file types print fdinfo through
-   `ib_uverbs_fd_show_fdinfo()`, so one line there covers them. Until
-   then, a process holding contexts on two VFs whose ctxns collide
-   cannot be dumped (the S2 refusal); split across processes it can.
+   `ib_uverbs_fd_show_fdinfo()`, so one line there covers them.
+   Landed as `ibdev` and `ibdev_index`.
 2. **Which context owns each mmap,** for more than one context per VF:
    a per-ufile query (or fdinfo) listing the `vm_start` of each live
    mapping on the ufile's `umaps` list. Restore's `UPDATE_VMA_MAP` can
