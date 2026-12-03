@@ -52,6 +52,44 @@
 #endif
 #define LOG_PREFIX "rdma_mlx5_vfmig_plugin: "
 
+/*
+ * One ucontext snapshot, attached to its VF's claimed entry by the
+ * RDMA_DUMP_UVERBS_CONTEXT hook (rdma_mlx5_vfmig_plugin_dump_uverbs_context)
+ * and written as its own image record by the RDMA_SAVE_IBDEV hook. is_dyn
+ * selects which of the two shapes below is live.
+ */
+struct vfmig_dumped_uctx {
+	struct vfmig_dumped_uctx *next;
+	uint32_t ctxn;
+	bool is_dyn;
+	uint32_t source_devx_uid;
+	char source_cdev_path[PATH_MAX];
+
+	/*
+	 * Both shapes: QUERY_UCONTEXT's meta, or QUERY_DYN_UARS' optional
+	 * meta (only its TD fields are meaningful for a dyn ucontext).
+	 */
+	struct mlx5_ib_vfmig_ucontext_meta_local meta;
+
+	/* static-UAR shape (is_dyn == false) */
+	uint32_t *uar_table;
+	size_t uar_n;
+	uint32_t *bfreg_count;
+	size_t bfreg_n;
+
+	/* dyn-UAR shape (is_dyn == true) */
+	struct mlx5_ib_vfmig_dyn_uar_record_local *dyn_records;
+	size_t dyn_n;
+};
+
+static void vfmig_dumped_uctx_free(struct vfmig_dumped_uctx *u)
+{
+	free(u->uar_table);
+	free(u->bfreg_count);
+	free(u->dyn_records);
+	free(u);
+}
+
 struct vfmig_claimed_vf {
 	struct vfmig_claimed_vf *next;
 	char ibdev[64];
@@ -67,37 +105,11 @@ struct vfmig_claimed_vf {
 	bool eth_suspended;
 	struct vfmig_rx_fence_handles fence;
 
-	/* The RDMA_SAVE_IBDEV hook wrote this VF's image record. */
+	/* The RDMA_SAVE_IBDEV hook wrote this VF's image records. */
 	bool saved;
 
-	/*
-	 * ucontext snapshot, attached by the RDMA_DUMP_UVERBS_CONTEXT
-	 * hook (rdma_mlx5_vfmig_plugin_dump_uverbs_context) and consumed
-	 * by the RDMA_SAVE_IBDEV hook. v0 carries a single snapshot per VF:
-	 * a VF backs one seed context on the bare-context critical path.
-	 * uctx_is_dyn selects which of the two shapes below is live.
-	 */
-	bool uctx_captured;
-	bool uctx_is_dyn;
-	uint32_t ctxn;
-	uint32_t source_devx_uid;
-	char source_cdev_path[PATH_MAX];
-
-	/*
-	 * Both shapes: QUERY_UCONTEXT's meta, or QUERY_DYN_UARS' optional
-	 * meta (only its TD fields are meaningful for a dyn ucontext).
-	 */
-	struct mlx5_ib_vfmig_ucontext_meta_local uctx_meta;
-
-	/* static-UAR shape (uctx_is_dyn == false) */
-	uint32_t *uctx_uar_table;
-	size_t uctx_uar_n;
-	uint32_t *uctx_bfreg_count;
-	size_t uctx_bfreg_n;
-
-	/* dyn-UAR shape (uctx_is_dyn == true) */
-	struct mlx5_ib_vfmig_dyn_uar_record_local *uctx_dyn_records;
-	size_t uctx_dyn_n;
+	/* The VF's contexts, in capture order. */
+	struct vfmig_dumped_uctx *uctxs;
 };
 
 static struct vfmig_claimed_vf *vfmig_claimed_head;
@@ -130,10 +142,13 @@ void vfmig_claimed_clear(void)
 	struct vfmig_claimed_vf *p, *n;
 
 	for (p = vfmig_claimed_head; p; p = n) {
+		struct vfmig_dumped_uctx *u, *un;
+
 		n = p->next;
-		free(p->uctx_uar_table);
-		free(p->uctx_bfreg_count);
-		free(p->uctx_dyn_records);
+		for (u = p->uctxs; u; u = un) {
+			un = u->next;
+			vfmig_dumped_uctx_free(u);
+		}
 		free(p);
 	}
 	vfmig_claimed_head = NULL;
@@ -165,6 +180,7 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 	uint32_t *uar = NULL, *cnt = NULL;
 	size_t uar_n = 0, cnt_n = 0, dyn_n = 0;
 	char link[64], cdev_path[PATH_MAX];
+	struct vfmig_dumped_uctx *u;
 	struct vfmig_claimed_vf *c;
 	ssize_t ll;
 	int rc;
@@ -190,12 +206,18 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 	 * context's UARs. Fail the dump before SAVE rather than write an
 	 * image restore must refuse.
 	 */
-	if (c->uctx_captured) {
-		if (c->ctxn == ctxn)
+	if (c->uctxs) {
+		if (c->uctxs->ctxn == ctxn)
 			return 0;
 		pr_err("vfmig: dump-uctx: ibdev=%s holds contexts ctxn=%u and ctxn=%u; more than one uverbs context "
 		       "per VF is not supported\n",
-		       ibdev, c->ctxn, ctxn);
+		       ibdev, c->uctxs->ctxn, ctxn);
+		return -1;
+	}
+
+	u = calloc(1, sizeof(*u));
+	if (!u) {
+		pr_err("vfmig: dump-uctx: out of memory for ibdev=%s ctxn=%u\n", ibdev, ctxn);
 		return -1;
 	}
 
@@ -208,6 +230,7 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 	ll = readlink(link, cdev_path, sizeof(cdev_path) - 1);
 	if (ll < 0) {
 		pr_perror("vfmig: dump-uctx: readlink(%s)", link);
+		free(u);
 		return -1;
 	}
 	cdev_path[ll] = '\0';
@@ -223,37 +246,39 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 		if (rc) {
 			pr_err("vfmig: dump-uctx: QUERY_DYN_UARS(ibdev=%s ctxn=%u) failed: %s\n", ibdev, ctxn,
 			       strerror(-rc));
+			free(u);
 			return -1;
 		}
-		c->uctx_is_dyn = true;
-		c->uctx_meta = meta;
-		c->uctx_dyn_records = dyn;
-		c->uctx_dyn_n = dyn_n;
-		c->source_devx_uid = 0; /* dyn QUERY carries no meta.devx_uid */
+		u->is_dyn = true;
+		u->meta = meta;
+		u->dyn_records = dyn;
+		u->dyn_n = dyn_n;
+		u->source_devx_uid = 0; /* dyn QUERY carries no meta.devx_uid */
 	} else if (rc) {
 		pr_err("vfmig: dump-uctx: QUERY_UCONTEXT(ibdev=%s ctxn=%u) failed: %s\n", ibdev, ctxn, strerror(-rc));
+		free(u);
 		return -1;
 	} else {
-		c->uctx_is_dyn = false;
-		c->uctx_meta = meta;
-		c->uctx_uar_table = uar;
-		c->uctx_uar_n = uar_n;
-		c->uctx_bfreg_count = cnt;
-		c->uctx_bfreg_n = cnt_n;
-		c->source_devx_uid = meta.devx_uid;
+		u->is_dyn = false;
+		u->meta = meta;
+		u->uar_table = uar;
+		u->uar_n = uar_n;
+		u->bfreg_count = cnt;
+		u->bfreg_n = cnt_n;
+		u->source_devx_uid = meta.devx_uid;
 	}
 
-	snprintf(c->source_cdev_path, sizeof(c->source_cdev_path), "%s", cdev_path);
-	c->ctxn = ctxn;
-	c->uctx_captured = true;
+	snprintf(u->source_cdev_path, sizeof(u->source_cdev_path), "%s", cdev_path);
+	u->ctxn = ctxn;
+	c->uctxs = u;
 
-	if (c->uctx_meta.flags & MLX5_IB_VFMIG_UCTX_META_F_TDN)
+	if (u->meta.flags & MLX5_IB_VFMIG_UCTX_META_F_TDN)
 		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u td=0x%x td_uid=%u\n",
-			c->uctx_is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, c->source_devx_uid,
-			c->uctx_meta.tdn, c->uctx_meta.td_uid);
+			u->is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, u->source_devx_uid, u->meta.tdn,
+			u->meta.td_uid);
 	else
 		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u (no td reported)\n",
-			c->uctx_is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, c->source_devx_uid);
+			u->is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, u->source_devx_uid);
 	return 0;
 }
 
@@ -1049,18 +1074,42 @@ static int vfmig_capture_one_vf(const char *pf_bdf, uint32_t vf_id, struct vfmig
 	return 0;
 }
 
+/* @u's snapshot in the image writer's shape. */
+static void vfmig_uctx_to_blob(const struct vfmig_dumped_uctx *u, struct vfmig_uctx_image_blob *b)
+{
+	memset(b, 0, sizeof(*b));
+	if (u->is_dyn) {
+		b->dyn_uar_records = u->dyn_records;
+		b->dyn_uar_records_len = u->dyn_n * sizeof(*u->dyn_records);
+		/* Restore takes only the transport domain from a dyn meta. */
+		if (u->meta.flags & MLX5_IB_VFMIG_UCTX_META_F_TDN) {
+			b->meta = &u->meta;
+			b->meta_len = sizeof(u->meta);
+		}
+	} else {
+		b->meta = &u->meta;
+		b->meta_len = sizeof(u->meta);
+		b->uar_table = u->uar_table;
+		b->uar_table_len = u->uar_n * sizeof(*u->uar_table);
+		b->bfreg_count = u->bfreg_count;
+		b->bfreg_count_len = u->bfreg_n * sizeof(*u->bfreg_count);
+	}
+	b->source_devx_uid = u->source_devx_uid;
+	b->has_source_devx_uid = true;
+}
+
 /*
- * Capture @c's firmware blob and append its Mlx5VfmigStateEntry to
- * mlx5_vfmig.img. Returns 0, or -1 (logged) with no record written.
+ * Capture @c's firmware blob and append one Mlx5VfmigStateEntry per
+ * context on it to mlx5_vfmig.img, or one without a snapshot for a VF
+ * with no context. Returns 0, or -1 (logged); records already appended
+ * stay, but the failure fails the dump.
  */
 static int vfmig_save_claimed_vf(struct vfmig_claimed_vf *c)
 {
-	struct vfmig_saved_vf sv;
 	struct vfmig_uctx_image_blob uctx_blob;
-	struct vfmig_uctx_image_blob *uctx = NULL;
+	const struct vfmig_dumped_uctx *u;
+	struct vfmig_saved_vf sv;
 	char cdev_path[PATH_MAX];
-	const char *cdev_for_record;
-	uint32_t ctxn = 0;
 
 	memset(&sv, 0, sizeof(sv));
 	if (vfmig_capture_one_vf(c->pf_bdf, c->vf_id, &sv)) {
@@ -1069,48 +1118,30 @@ static int vfmig_save_claimed_vf(struct vfmig_claimed_vf *c)
 	}
 
 	/*
-	 * source_cdev_path + ctxn come from the ucontext snapshot when one
-	 * was captured (the readlink'd cdev the context was opened
-	 * against). For a firmware-only VF (no seed context) fall back to
-	 * re-resolving the cdev from the ibdev; a miss there is not fatal,
-	 * so use an empty string.
+	 * A firmware-only VF (no seed context) re-resolves the cdev from
+	 * the ibdev; a miss there is not fatal, so use an empty string.
 	 */
-	if (c->uctx_captured && c->source_cdev_path[0]) {
-		cdev_for_record = c->source_cdev_path;
-		ctxn = c->ctxn;
-	} else {
+	if (!c->uctxs) {
 		if (find_uverbs_cdev_for_ibdev(c->ibdev, cdev_path, sizeof(cdev_path)))
 			cdev_path[0] = '\0';
-		cdev_for_record = cdev_path;
-	}
-
-	if (c->uctx_captured) {
-		memset(&uctx_blob, 0, sizeof(uctx_blob));
-		if (c->uctx_is_dyn) {
-			uctx_blob.dyn_uar_records = c->uctx_dyn_records;
-			uctx_blob.dyn_uar_records_len = c->uctx_dyn_n * sizeof(*c->uctx_dyn_records);
-			/* Restore takes only the transport domain from a dyn meta. */
-			if (c->uctx_meta.flags & MLX5_IB_VFMIG_UCTX_META_F_TDN) {
-				uctx_blob.meta = &c->uctx_meta;
-				uctx_blob.meta_len = sizeof(c->uctx_meta);
-			}
-		} else {
-			uctx_blob.meta = &c->uctx_meta;
-			uctx_blob.meta_len = sizeof(c->uctx_meta);
-			uctx_blob.uar_table = c->uctx_uar_table;
-			uctx_blob.uar_table_len = c->uctx_uar_n * sizeof(*c->uctx_uar_table);
-			uctx_blob.bfreg_count = c->uctx_bfreg_count;
-			uctx_blob.bfreg_count_len = c->uctx_bfreg_n * sizeof(*c->uctx_bfreg_count);
+		if (vfmig_append_state_entry(0, c->ibdev, cdev_path, c->pf_bdf, c->vf_id, sv.vhca_id, sv.vf_uuid,
+					     sv.blob_path, sv.blob_size, sv.iova_bits, NULL,
+					     c->fenced ? &c->fence : NULL)) {
+			pr_err("vfmig: failed to append state entry for pf=%s vf_id=%u\n", c->pf_bdf, c->vf_id);
+			return -1;
 		}
-		uctx_blob.source_devx_uid = c->source_devx_uid;
-		uctx_blob.has_source_devx_uid = true;
-		uctx = &uctx_blob;
+		return 0;
 	}
 
-	if (vfmig_append_state_entry(ctxn, c->ibdev, cdev_for_record, c->pf_bdf, c->vf_id, sv.vhca_id, sv.vf_uuid,
-				     sv.blob_path, sv.blob_size, sv.iova_bits, uctx, c->fenced ? &c->fence : NULL)) {
-		pr_err("vfmig: failed to append state entry for pf=%s vf_id=%u\n", c->pf_bdf, c->vf_id);
-		return -1;
+	for (u = c->uctxs; u; u = u->next) {
+		vfmig_uctx_to_blob(u, &uctx_blob);
+		if (vfmig_append_state_entry(u->ctxn, c->ibdev, u->source_cdev_path, c->pf_bdf, c->vf_id, sv.vhca_id,
+					     sv.vf_uuid, sv.blob_path, sv.blob_size, sv.iova_bits, &uctx_blob,
+					     c->fenced ? &c->fence : NULL)) {
+			pr_err("vfmig: failed to append state entry for pf=%s vf_id=%u ctxn=%u\n", c->pf_bdf,
+			       c->vf_id, u->ctxn);
+			return -1;
+		}
 	}
 	return 0;
 }
