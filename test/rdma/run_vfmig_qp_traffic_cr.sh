@@ -39,8 +39,9 @@
 #   asyncev   the holder leaves an IBV_EVENT_COMM_EST queued unread, for a
 #             QP left in RTR. criu dump --leave-running must carry it in
 #             the image and leave it queued; then migrate as above, and
-#             the restored holder must read that event, for that QP, and
-#             no other.
+#             the restored holder must read that event, for that QP,
+#             first. The --leave-running dump bounces the port, so the
+#             PORT_ERR and PORT_ACTIVE it queues follow, and nothing else.
 #
 # Hardware-only; needs >= max(SRC_VF,DST_VF)+1 VFs and a PF netdev (for the
 # VF admin MAC). Self-skips to PASS when a precondition is missing; set
@@ -370,14 +371,19 @@ expect_source_back() {
 	[[ "$out" == OK ]] || fail "source QP: $out"
 }
 
-# The dump peeked exactly one queued event, a COMM_EST (4) for a QP.
+# The dump peeked a COMM_EST (4) for a QP first. A --leave-running dump
+# bounces the port, so a later dump also finds PORT_ERR (10) and
+# PORT_ACTIVE (9) behind it, and nothing else. Sets QUEUED to the count.
 expect_queued_comm_est() {
-	local n
-	n="$(grep -acE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+:' "$IMG/dump.log")"
+	local other
+	QUEUED="$(grep -acE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+:' "$IMG/dump.log")"
 	grep -qaE 'infinibandevent id 0x[0-9a-f]+: queued event 0: type 4 element 0x[0-9a-f]+ object type [1-9][0-9]* handle' \
-		"$IMG/dump.log" && [[ "$n" == 1 ]] \
-		|| { grep -a 'infinibandevent' "$IMG/dump.log" >&2; fail "dump did not peek one queued COMM_EST"; }
-	note "dump peeked: $(grep -aoE 'queued event 0: .*' "$IMG/dump.log")"
+		"$IMG/dump.log" \
+		|| { grep -a 'infinibandevent' "$IMG/dump.log" >&2; fail "dump did not peek a queued COMM_EST first"; }
+	other="$(grep -aE 'infinibandevent id 0x[0-9a-f]+: queued event [1-9][0-9]*:' "$IMG/dump.log" \
+		| grep -avE ': type (9|10) element 0x[0-9a-f]+ object type 0 handle 0$')"
+	[[ -z "$other" ]] || { echo "$other" >&2; fail "dump peeked a queued event other than COMM_EST and port events"; }
+	note "dump peeked $QUEUED event(s): $(grep -aoE 'queued event [0-9]+: type [0-9]+' "$IMG/dump.log" | sed 's/queued event //' | paste -sd, -)"
 }
 
 run_mode() {
@@ -462,7 +468,7 @@ run_mode() {
 		HOLDER_PID=""
 		expect_queued_comm_est
 		migrate_to_dest
-		grep -qaE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_EVENTS\(1 events\) ok' "$IMG/restore.log" \
+		grep -qaE "RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_EVENTS\\($QUEUED events\\) ok" "$IMG/restore.log" \
 			|| { grep -a 'RESTORE_EVENTS' "$IMG/restore.log" >&2; fail "pie did not restore the queued event"; }
 		;;
 	migrate)

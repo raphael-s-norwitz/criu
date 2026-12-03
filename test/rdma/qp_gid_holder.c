@@ -18,7 +18,8 @@
  *
  *   SIGUSR2  write "STATE <n>" (ibv_query_qp), touching nothing else
  *   SIGUSR1  check the QP is still RTS; with "comm-est", read the async
- *            event, which must be the only one and the RTR QP's COMM_EST;
+ *            events: the first must be the RTR QP's COMM_EST, and any
+ *            others PORT_ERR or PORT_ACTIVE;
  *            then post the held send's receive and wait for both, or
  *            exchange another zero-length SEND; write "OK" or "FAIL: ..."
  *   SIGTERM  exit
@@ -185,7 +186,7 @@ static int raise_comm_est(int sgid_index, char *msg, size_t len)
 	return 0;
 }
 
-/* The COMM_EST raised before the dump must be the only event, for est_rx. */
+/* The COMM_EST raised before the dump must be the first event, for est_rx, and the only one but port events. */
 static int read_comm_est(char *msg, size_t len)
 {
 	struct ibv_async_event e;
@@ -201,8 +202,16 @@ static int read_comm_est(char *msg, size_t len)
 				ibv_event_type_str(e.event_type), (void *)e.element.qp,
 				ibv_event_type_str(IBV_EVENT_COMM_EST), (void *)est_rx),
 		       -1;
-	if (async_event_ready(0))
-		return snprintf(msg, len, "FAIL: a second async event is queued"), -1;
+	/* A --leave-running dump bounces the port, which queues PORT_ERR and PORT_ACTIVE behind it. */
+	while (async_event_ready(0)) {
+		if (ibv_get_async_event(ctx, &e))
+			return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
+		ibv_ack_async_event(&e);
+		if (e.event_type != IBV_EVENT_PORT_ERR && e.event_type != IBV_EVENT_PORT_ACTIVE)
+			return snprintf(msg, len, "FAIL: a second async event, %s, is queued",
+					ibv_event_type_str(e.event_type)),
+			       -1;
+	}
 	st = qp_state_of(est_rx);
 	if (st != IBV_QPS_RTR)
 		return snprintf(msg, len, "FAIL: RTR QP state %d after restore", st), -1;
