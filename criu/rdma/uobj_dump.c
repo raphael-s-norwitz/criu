@@ -134,6 +134,7 @@ static void rdma_drop_dumped_ufiles(void)
 		list_del(&uf->link);
 		if (uf->holder_uctx_fd >= 0)
 			close(uf->holder_uctx_fd);
+		xfree(uf->event_files);
 		xfree(uf);
 	}
 }

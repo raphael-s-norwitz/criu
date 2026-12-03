@@ -53,6 +53,13 @@ int rdma_ibdev_from_chrdev(unsigned int maj, unsigned int min,
  * not expose) and closes it during cleanup. -1 means "not stashed"
  * (the dup failed); the MR walk then cannot query and fails closed.
  */
+/* An event file dumped for a context: its kernel ID and its image id. */
+struct rdma_dumped_event_file {
+	uint32_t event_file_id;
+	uint32_t id;
+	bool comp_channel;
+};
+
 struct rdma_dumped_ufile {
 	pid_t pid;
 	uint32_t ctxn;
@@ -66,10 +73,10 @@ struct rdma_dumped_ufile {
 	char ibdev[64];
 	int holder_uctx_fd;
 	int holder_fd_no; /* the fd number @pid held the cdev at */
-	uint32_t async_file_id; /* image id of the context's one async event file */
-	bool has_async_file;
 	/* From CHECKPOINT_QUERY_DEFAULT_ASYNC, after the suspend; 0: none. */
 	uint32_t default_async_file_id;
+	struct rdma_dumped_event_file *event_files;
+	size_t n_event_files;
 	struct list_head link;
 };
 extern struct list_head rdma_dumped_ufiles;
