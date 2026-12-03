@@ -50,6 +50,12 @@ message uverbs_file_entry {
 	optional uint32		holder_fd	= 8;
 };
 
+enum uverbs_event_file_kind {
+	UVEF_UNKNOWN		= 0;
+	UVEF_ASYNC_EVENT	= 1;
+	UVEF_COMP_CHANNEL	= 2;
+};
+
 /*
  * An async event queued on the file and not yet read at dump, as
  * UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS returns it. element and event_type
@@ -64,15 +70,28 @@ message uverbs_queued_event {
 	required uint32		obj_handle	= 4;
 };
 
+/*
+ * An "[infinibandevent]" file: an async event file or a completion
+ * channel, told apart by kind. Both come from fdinfo.
+ */
 message uverbs_event_file_entry {
-	required uint32		id		= 1;
-	optional uint32		ctxn		= 2;
+	required uint32			id		= 1;
+	optional uint32			ctxn		= 2;
 	/*
 	 * Source ibdev of the owning context. ctxn is unique per ibdev
 	 * only, so (ib_dev, ctxn) names the uverbs_file_entry this event
 	 * file belongs to.
 	 */
-	optional string		ib_dev		= 3;
-	/* Oldest first; restore queues them ahead of any raised since. */
-	repeated uverbs_queued_event	queued	= 7;
+	optional string			ib_dev		= 3;
+	optional uverbs_event_file_kind	kind		= 4;
+	/*
+	 * The kernel's ID for the file, unique among its context's event
+	 * files. A CQ's or QP's async_file_id and comp_channel_id, and the
+	 * context's default_async_file_id, name files by it.
+	 */
+	optional uint32			event_file_id	= 5;
+	/* Async event files only: the file is the context's default. */
+	optional bool			is_default	= 6;
+	/* Async event files only. Oldest first; restore queues them ahead of any raised since. */
+	repeated uverbs_queued_event	queued		= 7;
 };

@@ -2267,6 +2267,42 @@ static int parse_fdinfo_pid_s(int pid, int fd, int type, void *arg)
 			entry_met = true;
 			continue;
 		}
+		if (type == FD_TYPES__UVERBSASYNCFD &&
+		    (fdinfo_field(str, "ibdev") || fdinfo_field(str, "type") || fdinfo_field(str, "event_file_id") ||
+		     fdinfo_field(str, "default"))) {
+			UverbsEventFileEntry *uvae = arg;
+			char val[64];
+
+			if (fdinfo_field(str, "event_file_id")) {
+				if (sscanf(str, "event_file_id: %u", &uvae->event_file_id) != 1)
+					goto parse_err;
+				uvae->has_event_file_id = true;
+			} else if (fdinfo_field(str, "default")) {
+				int d;
+
+				if (sscanf(str, "default: %d", &d) != 1)
+					goto parse_err;
+				uvae->is_default = d;
+				uvae->has_is_default = true;
+			} else if (sscanf(str, "%*s %63s", val) != 1) {
+				goto parse_err;
+			} else if (fdinfo_field(str, "ibdev")) {
+				xfree(uvae->ib_dev);
+				uvae->ib_dev = xstrdup(val);
+				if (!uvae->ib_dev)
+					goto out;
+			} else {
+				if (!strcmp(val, "async_event"))
+					uvae->kind = UVERBS_EVENT_FILE_KIND__UVEF_ASYNC_EVENT;
+				else if (!strcmp(val, "comp_channel"))
+					uvae->kind = UVERBS_EVENT_FILE_KIND__UVEF_COMP_CHANNEL;
+				else
+					goto parse_err;
+				uvae->has_kind = true;
+			}
+			entry_met = true;
+			continue;
+		}
 		if (fdinfo_field(str, "ino") || fdinfo_field(str, "NSpid") || fdinfo_field(str, "Pid")) {
 			struct pidfd_dump_info *pidfd_info = arg;
 

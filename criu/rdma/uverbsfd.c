@@ -58,49 +58,6 @@ bool is_async_eventfd(char *link)
 }
 
 /*
- * Name the ibdev of the context an event file belongs to. The event
- * file's fdinfo carries ctxn only, and ctxn is unique per ibdev only,
- * so resolve it among the contexts the early capture pass recorded:
- * prefer a unique ibdev across the whole dump, else a unique one among
- * @pid's contexts. Refuse when neither pins it down rather than bind
- * the event file to the wrong device's context at restore.
- */
-static const char *rdma_event_file_ibdev(pid_t pid, uint32_t ctxn)
-{
-	const char *any = NULL, *own = NULL;
-	bool any_amb = false, own_amb = false;
-	struct rdma_dumped_ufile *uf;
-
-	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
-		if (!uf->has_ctxn || uf->ctxn != ctxn)
-			continue;
-		if (any && strcmp(any, uf->ibdev))
-			any_amb = true;
-		if (!any)
-			any = uf->ibdev;
-		if (uf->pid != pid)
-			continue;
-		if (own && strcmp(own, uf->ibdev))
-			own_amb = true;
-		if (!own)
-			own = uf->ibdev;
-	}
-
-	if (!any) {
-		pr_err("infinibandevent pid=%d ctxn=%u: no captured uverbs context with that ctxn\n", pid, ctxn);
-		return NULL;
-	}
-	if (!any_amb)
-		return any;
-	if (own && !own_amb)
-		return own;
-	pr_err("infinibandevent pid=%d ctxn=%u: contexts on several ibdevs share this ctxn and the event file's "
-	       "fdinfo does not name its device; refusing to guess\n",
-	       pid, ctxn);
-	return NULL;
-}
-
-/*
  * Restore allocates a context's async event file first, so that it is
  * the context's default (the file restored CQs and QPs, and objects
  * created later through the write() commands, report to). The image
@@ -128,6 +85,8 @@ static struct rdma_dumped_ufile *rdma_note_async_file(const char *ibdev, uint32_
 		if (!found)
 			found = uf;
 	}
+	if (!found)
+		pr_err("infinibandevent id %#x: no captured uverbs context ibdev=%s ctxn=%u\n", id, ibdev, ctxn);
 	return found;
 }
 
@@ -204,8 +163,8 @@ static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 	FileEntry fe = FILE_ENTRY__INIT;
 	struct rdma_dumped_ufile *uf;
 	struct cr_img *img;
-	const char *ibdev;
-	int ret;
+	bool comp;
+	int ret = -1;
 
 	uvae.id = id;
 
@@ -214,24 +173,29 @@ static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 	 * (fill_fdlink → anon_inode:… breaks mount lookup in files-reg.c).
 	 */
 	if (parse_fdinfo_pid(p->pid, p->fd, FD_TYPES__UVERBSASYNCFD, &uvae))
-		return -1;
+		goto out;
 
-	if (!uvae.has_ctxn) {
-		pr_err("infinibandevent pid=%d fd=%d: fdinfo has no ctxn\n", p->pid, p->fd);
-		return -1;
+	if (!uvae.has_ctxn || !uvae.ib_dev || !uvae.has_kind || !uvae.has_event_file_id) {
+		pr_err("infinibandevent pid=%d fd=%d: fdinfo lacks ctxn, ibdev, type or event_file_id; the kernel "
+		       "cannot name the file's context and kind\n",
+		       p->pid, p->fd);
+		goto out;
 	}
-	ibdev = rdma_event_file_ibdev(p->pid, uvae.ctxn);
-	if (!ibdev)
-		return -1;
-	uf = rdma_note_async_file(ibdev, uvae.ctxn, id);
+	comp = uvae.kind == UVERBS_EVENT_FILE_KIND__UVEF_COMP_CHANNEL;
+	if (!comp && !uvae.has_is_default) {
+		pr_err("infinibandevent pid=%d fd=%d: async event file's fdinfo lacks default\n", p->pid, p->fd);
+		goto out;
+	}
+	uf = rdma_note_async_file(uvae.ib_dev, uvae.ctxn, id);
 	if (!uf)
-		return -1;
-	uvae.ib_dev = (char *)ibdev;
-	if (rdma_dump_queued_async_events(uf, lfd, &uvae))
-		return -1;
+		goto out;
+	if (!comp && rdma_dump_queued_async_events(uf, lfd, &uvae))
+		goto out;
 
-	pr_info("Dumping infinibandevent anon_inode %d with id %#x ibdev=%s ctxn %u (%zu queued events)\n", lfd, id,
-		ibdev, uvae.ctxn, uvae.n_queued);
+	pr_info("Dumping infinibandevent anon_inode %d with id %#x: %s event_file_id %u%s ibdev=%s ctxn %u "
+		"(%zu queued events)\n",
+		lfd, id, comp ? "completion channel" : "async event file", uvae.event_file_id,
+		uvae.is_default ? " (default)" : "", uvae.ib_dev, uvae.ctxn, uvae.n_queued);
 
 	fe.type = FD_TYPES__UVERBSASYNCFD;
 	fe.id = uvae.id;
@@ -239,9 +203,11 @@ static int dump_async_eventfile(int lfd, u32 id, const struct fd_parms *p)
 
 	img = img_from_set(glob_imgset, CR_FD_FILES);
 	ret = pb_write_one(img, &fe, PB_FILE);
+out:
 	if (uvae.n_queued)
 		xfree(uvae.queued[0]);
 	xfree(uvae.queued);
+	xfree(uvae.ib_dev);
 	return ret;
 }
 
