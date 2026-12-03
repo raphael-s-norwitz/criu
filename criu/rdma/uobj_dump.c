@@ -1677,6 +1677,58 @@ int rdma_capture_event_state(void)
 	return 0;
 }
 
+static bool uobj_has_event_file(const struct rdma_dumped_ufile *uf, uint32_t event_file_id, bool comp_channel)
+{
+	for (size_t i = 0; i < uf->n_event_files; i++)
+		if (uf->event_files[i].event_file_id == event_file_id &&
+		    uf->event_files[i].comp_channel == comp_channel)
+			return true;
+	return false;
+}
+
+/*
+ * Every event file a context or its objects name must be in the image.
+ * One no fd carries was closed while the kernel still delivers to it:
+ * its events pile up unread, and restore would have nothing to bind the
+ * objects to. Reports every one, then fails.
+ */
+static int uobj_check_event_files(void)
+{
+	struct rdma_dumped_ufile *uf;
+	struct rdma_captured_uobj *c;
+	int ret = 0;
+
+	list_for_each_entry(uf, &rdma_dumped_ufiles, link) {
+		if (!uf->has_uvfe_id || !uf->default_async_file_id ||
+		    uobj_has_event_file(uf, uf->default_async_file_id, false))
+			continue;
+		pr_err("uobj DAG: ibdev=%s ctxn=%u: the default async event file, event_file_id %u, has no fd in the "
+		       "dumped tree; refusing to dump a context whose events go to a file nothing can read\n",
+		       uf->ibdev, uf->ctxn, uf->default_async_file_id);
+		ret = -1;
+	}
+
+	list_for_each_entry(c, &rdma_captured_uobjs, link) {
+		const char *what = c->type == R3_UOBJ_TYPE__R3UT_CQ ? "CQ" : "QP";
+
+		if (!c->has_ev)
+			continue;
+		if (!uobj_has_event_file(c->uf, c->ev.async_file_id, false)) {
+			pr_err("uobj DAG: %s handle=%u on ibdev=%s ctxn=%u reports to async event file event_file_id "
+			       "%u, which has no fd in the dumped tree; refusing to dump\n",
+			       what, c->handle, c->uf->ibdev, c->uf->ctxn, c->ev.async_file_id);
+			ret = -1;
+		}
+		if (c->ev.comp_channel_id && !uobj_has_event_file(c->uf, c->ev.comp_channel_id, true)) {
+			pr_err("uobj DAG: CQ handle=%u on ibdev=%s ctxn=%u is on completion channel event_file_id %u, "
+			       "which has no fd in the dumped tree; refusing to dump\n",
+			       c->handle, c->uf->ibdev, c->uf->ctxn, c->ev.comp_channel_id);
+			ret = -1;
+		}
+	}
+	return ret;
+}
+
 /*
  * Emit phase: serialize the captured uobjects to rdma_uobj.img, binding
  * each entry's ufile_id from its ufile's now-assigned uvfe_id (back-
@@ -1690,6 +1742,9 @@ int rdma_emit_uobj_dag(void)
 	struct rdma_captured_uobj *c;
 	struct cr_img *img = NULL;
 	int ret = -1;
+
+	if (uobj_check_event_files())
+		goto out;
 
 	if (list_empty(&rdma_captured_uobjs)) {
 		pr_debug("uobj DAG: nothing captured, no rdma_uobj.img\n");
