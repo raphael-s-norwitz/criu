@@ -46,6 +46,10 @@
 #             --leave-running must refuse it, naming the file, with no
 #             SAVE; the tasks keep running and the QP passes traffic.
 #
+# Every restored holder must exit on SIGTERM: destroying a CQ or QP waits
+# until the kernel's count of reported events matches what the process
+# acked, so an unseeded counter hangs the holder.
+#
 # Hardware-only; needs >= max(SRC_VF,DST_VF)+1 VFs and a PF netdev (for the
 # VF admin MAC). Self-skips to PASS when a precondition is missing; set
 # VFMIG_CR_HW=1 to make a skip a failure.
@@ -543,7 +547,8 @@ migrate_to_dest() {
 	out="$(holder_ask USR1 "$RESTORED_PID")"
 	note "restored QP (pid $RESTORED_PID, $dib): $out"
 	[[ "$out" == OK ]] || fail "restored QP: $out"
-	kill -TERM "$RESTORED_PID" 2>/dev/null
+	out="$(holder_ask TERM "$RESTORED_PID")"
+	[[ "$out" == EXITED ]] || fail "restored holder on SIGTERM: $out (destroy waiting on an event count?)"
 	RESTORED_PID=""
 }
 

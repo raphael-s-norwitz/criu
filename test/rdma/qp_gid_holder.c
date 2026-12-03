@@ -23,7 +23,8 @@
  *            others PORT_ERR or PORT_ACTIVE;
  *            then post the held send's receive and wait for both, or
  *            exchange another zero-length SEND; write "OK" or "FAIL: ..."
- *   SIGTERM  exit
+ *   SIGTERM  destroy everything, which waits for every reported event to
+ *            have been acked, write "EXITED" and exit
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -386,5 +387,6 @@ int main(int argc, char **argv)
 	ibv_destroy_cq(cq);
 	ibv_dealloc_pd(pd);
 	ibv_close_device(ctx);
+	status("EXITED");
 	return 0;
 }
