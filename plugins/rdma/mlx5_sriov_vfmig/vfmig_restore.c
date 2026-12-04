@@ -189,6 +189,18 @@ static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source_path(const char *so
 	return NULL;
 }
 
+/*
+ * The cached context a device VMA at @addr, @offset bytes into source
+ * cdev @path, belongs to. A VF carries one context, which takes every
+ * VMA of its cdev. Returns NULL for a path we do not own.
+ */
+static struct vfmig_restored_ctx *vfmig_ctx_for_vma(const char *path, uint64_t addr, uint64_t offset)
+{
+	(void)addr;
+	(void)offset;
+	return vfmig_ctx_lookup_by_source_path(path);
+}
+
 static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source(const char *source_ibdev, uint32_t source_ctxn)
 {
 	struct vfmig_restored_ctx *p;
@@ -1134,12 +1146,12 @@ int rdma_mlx5_vfmig_plugin_open_uverbs_cdev(const UverbsFileEntry *uvfe)
 }
 
 /*
- * UPDATE_VMA_MAP hook. Core restore calls this for every device VMA
- * backed by a plugin-claimed file (VMA_EXT_PLUGIN); we recognize the
- * seed context's UAR mapping by its source cdev @path, ensure the
- * destination context is open + replayed (vfmig_ensure_cdev_open), and
- * hand back a dup'd fd plus the page offset so core mmaps the UAR off
- * the restored cdev.
+ * UPDATE_VMA_MAP hook. Core restore calls this, in the restoring task,
+ * for every device VMA backed by a plugin-claimed file (VMA_EXT_PLUGIN);
+ * we find the context the VMA belongs to from its source cdev @path,
+ * @addr and offset (vfmig_ctx_for_vma), ensure that destination context
+ * is open + replayed (vfmig_ensure_cdev_open), and hand back a dup'd fd
+ * plus the page offset so core mmaps the UAR off the restored context.
  *
  * The UAR page offset is stable across the migration: RESTORE_UCONTEXT
  * / RESTORE_DYN_UARS reproduce the same UAR indices on the destination,
@@ -1155,12 +1167,10 @@ int rdma_mlx5_vfmig_plugin_update_vma_map(const char *path, const uint64_t addr,
 	struct vfmig_restored_ctx *c;
 	int dup_fd;
 
-	(void)addr;
-
 	if (!vfmig_active)
 		return -ENOTSUP;
 
-	c = vfmig_ctx_lookup_by_source_path(path);
+	c = vfmig_ctx_for_vma(path, addr, old_pgoff);
 	if (!c)
 		return -ENOTSUP;
 
@@ -1175,8 +1185,8 @@ int rdma_mlx5_vfmig_plugin_update_vma_map(const char *path, const uint64_t addr,
 
 	*new_pgoff = old_pgoff;
 	*plugin_fd = dup_fd;
-	pr_info("vfmig: update_vma_map path=%s pgoff=%#llx -> dest_fd=%d (dup of cached)\n", path,
-		(unsigned long long)old_pgoff, dup_fd);
+	pr_info("vfmig: update_vma_map path=%s addr=%#llx pgoff=%#llx -> dest_fd=%d ctxn=%u (dup of cached)\n",
+		path, (unsigned long long)addr, (unsigned long long)old_pgoff, dup_fd, c->source_ctxn);
 	return 1;
 }
 
