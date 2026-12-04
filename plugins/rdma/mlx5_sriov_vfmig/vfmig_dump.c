@@ -18,8 +18,9 @@
  *     resumes the set (RESUME_VHCA) once the snapshot is done.
  *
  *   - the SAVE. The RDMA_SAVE_IBDEV hook runs SAVE_VHCA_STATE on each
- *     claimed VF at the end of the dump proper and writes one blob +
- *     one Mlx5VfmigStateEntry per VF into the image.
+ *     claimed VF at the end of the dump proper and writes one blob per
+ *     VF and one Mlx5VfmigStateEntry per context on it (one for a VF
+ *     with none) into the image.
  *
  * Both sets are deduplicated by (pf_bdf, vf_id): a single VF can back
  * several uverbs contexts (e.g. one per worker thread, or across
@@ -226,6 +227,14 @@ static int vfmig_read_ctx_mmaps(int lfd, struct vfmig_mmap **out, size_t *n)
 	return 0;
 }
 
+static bool vfmig_uctxs_have_mmaps(const struct vfmig_dumped_uctx *u)
+{
+	for (; u; u = u->next)
+		if (u->n_mmaps)
+			return true;
+	return false;
+}
+
 /*
  * RDMA_DUMP_UVERBS_CONTEXT hook. Core RDMA dump calls this once per
  * uverbs context it walked, handing us @lfd -- a drained cdev fd that
@@ -233,7 +242,8 @@ static int vfmig_read_ctx_mmaps(int lfd, struct vfmig_mmap **out, size_t *n)
  * ucontext's UAR state via the MLX5_IB_OBJECT_VFMIG QUERY verbs, and
  * its mappings of the cdev from the fd's fdinfo. The snapshot is
  * attached to the matching claimed-VF entry; the RDMA_SAVE_IBDEV hook
- * folds it into that VF's image record.
+ * writes it as its own image record. A context seen again, through
+ * another fd on the same file, is captured once.
  *
  * The claim hook runs immediately before this one over the same
  * context (both inside core's dump_uverbsfile), so the claimed entry is
@@ -254,7 +264,7 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 	uint32_t *uar = NULL, *cnt = NULL;
 	size_t uar_n = 0, cnt_n = 0, dyn_n = 0;
 	char link[64], cdev_path[PATH_MAX];
-	struct vfmig_dumped_uctx *u;
+	struct vfmig_dumped_uctx *u, **tail;
 	struct vfmig_claimed_vf *c;
 	ssize_t ll;
 	int rc;
@@ -272,21 +282,9 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 		return -1;
 	}
 
-	/*
-	 * One context per VF: restore remaps a context's UAR VMAs by the
-	 * source cdev path (UPDATE_VMA_MAP), which every context on the VF
-	 * shares, so a second context's doorbells would land on the first
-	 * context's UARs. Fail the dump before SAVE rather than write an
-	 * image restore must refuse.
-	 */
-	if (c->uctxs) {
-		if (c->uctxs->ctxn == ctxn)
+	for (tail = &c->uctxs; *tail; tail = &(*tail)->next)
+		if ((*tail)->ctxn == ctxn)
 			return 0;
-		pr_err("vfmig: dump-uctx: ibdev=%s holds contexts ctxn=%u and ctxn=%u; more than one uverbs context "
-		       "per VF is not supported\n",
-		       ibdev, c->uctxs->ctxn, ctxn);
-		return -1;
-	}
 
 	u = calloc(1, sizeof(*u));
 	if (!u) {
@@ -348,7 +346,20 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 		vfmig_dumped_uctx_free(u);
 		return -1;
 	}
-	c->uctxs = u;
+
+	/*
+	 * Restore tells a VF's contexts' mappings apart only by these
+	 * lines, which a kernel without them does not print.
+	 */
+	if (c->uctxs && !u->n_mmaps && !vfmig_uctxs_have_mmaps(c->uctxs)) {
+		pr_err("vfmig: dump-uctx: ibdev=%s holds contexts ctxn=%u and ctxn=%u, and the kernel lists no "
+		       "mappings in their fdinfo; restoring more than one uverbs context per VF needs the "
+		       "\"mmap:\" lines\n",
+		       ibdev, c->uctxs->ctxn, ctxn);
+		vfmig_dumped_uctx_free(u);
+		return -1;
+	}
+	*tail = u;
 
 	if (u->meta.flags & MLX5_IB_VFMIG_UCTX_META_F_TDN)
 		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u td=0x%x td_uid=%u "
