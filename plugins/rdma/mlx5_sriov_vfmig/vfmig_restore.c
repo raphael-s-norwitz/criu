@@ -131,8 +131,9 @@ static struct vfmig_restored_vf *vfmig_restored_vf_lookup_by_uuid(const uint8_t 
  * open + ucontext replay are deferred to first use
  * (vfmig_ensure_cdev_open), fired by the OPEN_UVERBS_CDEV hook.
  * Process-global, keyed by (source ibdev, source ctxn) -- ctxn is a
- * per-ibdev restrack id, so contexts on two VFs can share one. Freed
- * by vfmig_restore_fini_close_all().
+ * per-ibdev restrack id, so contexts on two VFs can share one. A VF can
+ * have several; @mmaps and @owner_pid tell their device VMAs apart (see
+ * vfmig_ctx_for_vma). Freed by vfmig_restore_fini_close_all().
  *
  * Every entry's destination fd stays open until fini, after all
  * contexts are open: mlx5 refuses a further restore-mode GET_CONTEXT
@@ -183,16 +184,6 @@ struct vfmig_restored_ctx {
 	uint32_t owner_pid;
 };
 static struct vfmig_restored_ctx *vfmig_restored_ctxs;
-
-static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source_path(const char *source_cdev_path)
-{
-	struct vfmig_restored_ctx *p;
-
-	for (p = vfmig_restored_ctxs; p; p = p->next)
-		if (!strcmp(p->source_cdev_path, source_cdev_path))
-			return p;
-	return NULL;
-}
 
 static bool vfmig_ctx_maps(const struct vfmig_restored_ctx *c, uint64_t addr, uint64_t offset)
 {
@@ -1816,10 +1807,9 @@ static int vfmig_restore_init_all_vfs_internal(bool run_phase_b)
 			goto err;
 		}
 
-		if (vfmig_ctx_lookup_by_source_path(e->source_cdev_path)) {
-			pr_err("vfmig: multiple state entries reference source cdev path %s -- "
-			       "multi-ctxn-per-VF restore is not supported in v0\n",
-			       e->source_cdev_path);
+		if (vfmig_ctx_lookup_by_source(e->ibdev, e->ctxn)) {
+			pr_err("vfmig: image carries ibdev=%s ctxn=%u twice -- malformed image\n", e->ibdev,
+			       e->ctxn);
 			goto err;
 		}
 
