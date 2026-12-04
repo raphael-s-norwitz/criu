@@ -211,13 +211,18 @@ S2 makes the rule explicit rather than incidental, with comments on
 `struct vfmig_restored_ctx` and at the park in
 `vfmig_ensure_cdev_open()`.
 
-A gate cannot exercise it yet, because two contexts on one VF are not
-restorable. `UPDATE_VMA_MAP` finds a context's UAR VMAs by source cdev
-path, which every context on the VF shares. Restore already refused
-such images. S2 moves the refusal to dump: the plugin's per-context
-dump hook fails the dump, before SAVE, when a VF has a second context.
-Supporting it needs a way to tell which context a UAR VMA belongs to,
-which is a kernel ask (see "Asks for the kernel agent").
+`run_vfmig_multictx_cr.sh` `MODE=one_vf` exercises it with two contexts
+on one VF. Every context on a VF maps the same cdev, so
+`UPDATE_VMA_MAP` cannot tell their UAR VMAs apart by path. The dump
+records each context's mappings from the `mmap:` lines of its cdev
+fdinfo (kernel ask 2), one `mlx5_vfmig.img` record per context, with
+the pid of the process it was dumped through. Restore routes each VMA
+to the context whose mapping covers its address and offset. When
+contexts of two processes mapped the same address, the restoring
+task's context wins. A page no context lists, such as mlx5's clock
+info page, goes to the task's context on the device. A dump of a VF
+with two contexts on a kernel that prints no `mmap:` lines fails
+before SAVE.
 
 ## S3: image schema
 
@@ -466,8 +471,10 @@ Hardware gates (`test/rdma`):
     check runs when the destination GUIDs differ. `SPLIT=1` (default)
     uses two processes, one VF each. `SPLIT=0` uses one process and
     needs the device name in event-file fdinfo.
-  - `MODE=one_vf`: two contexts on one VF; the dump fails before SAVE
-    and the holder keeps working.
+  - `MODE=one_vf`: two contexts on one VF, in two processes
+    (`SPLIT=1`) or one (`SPLIT=0`), restored cross-slot. Each restored
+    context's fdinfo must list exactly the mappings it had on the
+    source.
 - **S4 refusals** (`run_vfmig_unrestorable_cr.sh`; the holder's
   `HOLDER_UNRESTORABLE=srq|wq|rwq`): one holder per kind on one VF.
   The dump fails naming the type, before any suspend or SAVE, and the
@@ -500,10 +507,11 @@ Hardware gates (`test/rdma`):
 
 ## Asks for the kernel agent
 
-Status at kernel 6078fc06d511: asks 1 and 3 landed with phase 1
+Status at kernel 093e6b62aa01: asks 1 and 3 landed with phase 1
 (0c68ae533dff, 5abb74ebcfd5, caa71e2ba20f). Ask 4 landed as
 `user_handle` in core `CHECKPOINT_QUERY_EVENTS` instead of per driver,
-which S1 uses; the per-driver attributes are not needed. Ask 2 is open.
+which S1 uses; the per-driver attributes are not needed. Ask 2 landed
+as `mmap:` lines in the uverbs cdev fdinfo (093e6b62aa01).
 
 1. **A device identifier in event file fdinfo,** for example `ibdev:`
    with the device name, or the ibdev index. `ctxn` is per ibdev, so a
@@ -517,7 +525,8 @@ which S1 uses; the per-driver attributes are not needed. Ask 2 is open.
    a per-ufile query (or fdinfo) listing the `vm_start` of each live
    mapping on the ufile's `umaps` list. Restore's `UPDATE_VMA_MAP` can
    then route each UAR VMA to its context instead of by the shared
-   cdev path. Later stage; not needed for S1-S4 or P1.
+   cdev path. Landed as one `mmap:` line per mapping on `umaps`
+   (start, end, byte offset), which the mlx5 vfmig plugin uses.
 3. **The phase 1 ABI as numbers:** object, method and attribute IDs, and
    the `struct ib_uverbs_uobj_events` layout, so CRIU's UAPI shim can
    copy them, as it does for RESTORE_CQ today.
