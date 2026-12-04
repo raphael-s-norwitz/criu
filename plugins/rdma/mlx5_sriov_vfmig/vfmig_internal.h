@@ -372,8 +372,9 @@ void vfmig_clear_image_dir_override(void);
  *
  * rdma_mlx5_vfmig_plugin_update_vma_map() is the UPDATE_VMA_MAP hook:
  * for a device VMA whose backing file is one of our source cdev paths,
- * it ensures the destination context is open + replayed and hands core
- * a dup'd cdev fd (and unchanged page offset) to mmap the UAR from.
+ * it finds the context the VMA belongs to, ensures that destination
+ * context is open + replayed and hands core a dup'd cdev fd (and
+ * unchanged page offset) to mmap the UAR from.
  */
 int mlx5_vfmig_plugin_restore_vf_only(int image_dir_fd);
 void vfmig_restore_fini_close_all(void);

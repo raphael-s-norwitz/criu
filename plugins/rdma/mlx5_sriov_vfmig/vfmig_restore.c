@@ -176,6 +176,11 @@ struct vfmig_restored_ctx {
 	 * mismatch, so no devx_uid is enforced across the seam.
 	 */
 	uint32_t source_devx_uid;
+
+	/* The source context's mappings of its cdev, and its owner's pid. */
+	struct vfmig_mmap *mmaps;
+	size_t n_mmaps;
+	uint32_t owner_pid;
 };
 static struct vfmig_restored_ctx *vfmig_restored_ctxs;
 
@@ -189,16 +194,76 @@ static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source_path(const char *so
 	return NULL;
 }
 
+static bool vfmig_ctx_maps(const struct vfmig_restored_ctx *c, uint64_t addr, uint64_t offset)
+{
+	size_t i;
+
+	for (i = 0; i < c->n_mmaps; i++) {
+		const struct vfmig_mmap *m = &c->mmaps[i];
+
+		if (addr >= m->start && addr < m->end && m->offset + (addr - m->start) == offset)
+			return true;
+	}
+	return false;
+}
+
 /*
  * The cached context a device VMA at @addr, @offset bytes into source
- * cdev @path, belongs to. A VF carries one context, which takes every
- * VMA of its cdev. Returns NULL for a path we do not own.
+ * cdev @path, belongs to. A VF with one context takes every VMA of its
+ * cdev. With several, it is the context whose recorded mapping covers
+ * the VMA; contexts of two processes can map the same address, and the
+ * one the restoring task owns wins. A VMA no context lists, such as
+ * mlx5's per-device clock info page, goes to the restoring task's
+ * context on the device, or any. Sets *@why for the log. Returns NULL
+ * for a path we do not own, with *@err set (logged) for a VMA several
+ * contexts claim.
  */
-static struct vfmig_restored_ctx *vfmig_ctx_for_vma(const char *path, uint64_t addr, uint64_t offset)
+static struct vfmig_restored_ctx *vfmig_ctx_for_vma(const char *path, uint64_t addr, uint64_t offset,
+						    const char **why, bool *err)
 {
-	(void)addr;
-	(void)offset;
-	return vfmig_ctx_lookup_by_source_path(path);
+	struct vfmig_restored_ctx *p, *any = NULL, *own = NULL, *hit = NULL, *own_hit = NULL;
+	int n_path = 0, n_hit = 0, n_own_hit = 0;
+	uint32_t me = getpid();
+
+	*err = false;
+	for (p = vfmig_restored_ctxs; p; p = p->next) {
+		if (strcmp(p->source_cdev_path, path))
+			continue;
+		n_path++;
+		any = p;
+		if (p->owner_pid == me && !own)
+			own = p;
+		if (!vfmig_ctx_maps(p, addr, offset))
+			continue;
+		n_hit++;
+		hit = p;
+		if (p->owner_pid == me) {
+			n_own_hit++;
+			own_hit = p;
+		}
+	}
+
+	if (n_path <= 1) {
+		*why = "the cdev's only context";
+		return any;
+	}
+	if (n_hit == 1) {
+		*why = "its mapping";
+		return hit;
+	}
+	if (n_own_hit == 1) {
+		*why = "its mapping in this task";
+		return own_hit;
+	}
+	if (n_hit) {
+		pr_err("vfmig: update_vma_map path=%s addr=%#llx offset=%#llx: %d contexts mapped it, %d of them in "
+		       "pid %u; cannot tell which this VMA belongs to\n",
+		       path, (unsigned long long)addr, (unsigned long long)offset, n_hit, n_own_hit, me);
+		*err = true;
+		return NULL;
+	}
+	*why = own ? "unlisted, this task's context" : "unlisted, any context on the cdev";
+	return own ? own : any;
 }
 
 static struct vfmig_restored_ctx *vfmig_ctx_lookup_by_source(const char *source_ibdev, uint32_t source_ctxn)
@@ -1151,7 +1216,8 @@ int rdma_mlx5_vfmig_plugin_open_uverbs_cdev(const UverbsFileEntry *uvfe)
  * we find the context the VMA belongs to from its source cdev @path,
  * @addr and offset (vfmig_ctx_for_vma), ensure that destination context
  * is open + replayed (vfmig_ensure_cdev_open), and hand back a dup'd fd
- * plus the page offset so core mmaps the UAR off the restored context.
+ * plus the page offset so core mmaps the UAR off the restored context:
+ * a mapping made through one context's fd belongs to that context.
  *
  * The UAR page offset is stable across the migration: RESTORE_UCONTEXT
  * / RESTORE_DYN_UARS reproduce the same UAR indices on the destination,
@@ -1165,12 +1231,16 @@ int rdma_mlx5_vfmig_plugin_update_vma_map(const char *path, const uint64_t addr,
 					  uint64_t *new_pgoff, int *plugin_fd)
 {
 	struct vfmig_restored_ctx *c;
+	const char *why = NULL;
+	bool err;
 	int dup_fd;
 
 	if (!vfmig_active)
 		return -ENOTSUP;
 
-	c = vfmig_ctx_for_vma(path, addr, old_pgoff);
+	c = vfmig_ctx_for_vma(path, addr, old_pgoff, &why, &err);
+	if (err)
+		return -1;
 	if (!c)
 		return -ENOTSUP;
 
@@ -1185,8 +1255,8 @@ int rdma_mlx5_vfmig_plugin_update_vma_map(const char *path, const uint64_t addr,
 
 	*new_pgoff = old_pgoff;
 	*plugin_fd = dup_fd;
-	pr_info("vfmig: update_vma_map path=%s addr=%#llx pgoff=%#llx -> dest_fd=%d ctxn=%u (dup of cached)\n",
-		path, (unsigned long long)addr, (unsigned long long)old_pgoff, dup_fd, c->source_ctxn);
+	pr_info("vfmig: update_vma_map path=%s addr=%#llx pgoff=%#llx -> dest_fd=%d ctxn=%u (dup of cached; %s)\n",
+		path, (unsigned long long)addr, (unsigned long long)old_pgoff, dup_fd, c->source_ctxn, why);
 	return 1;
 }
 
@@ -1821,6 +1891,22 @@ static int vfmig_restore_init_all_vfs_internal(bool run_phase_b)
 		snprintf(c->dest_cdev_path, sizeof(c->dest_cdev_path), "%s", v->dest_cdev_path);
 		c->dest_cdev_fd = -1;
 		c->source_devx_uid = e->has_source_devx_uid ? e->source_devx_uid : 0;
+		c->owner_pid = e->has_owner_pid ? e->owner_pid : 0;
+		if (e->n_mmaps) {
+			size_t k;
+
+			c->mmaps = calloc(e->n_mmaps, sizeof(*c->mmaps));
+			if (!c->mmaps) {
+				free(c);
+				goto err;
+			}
+			for (k = 0; k < e->n_mmaps; k++) {
+				c->mmaps[k].start = e->mmaps[k]->start;
+				c->mmaps[k].end = e->mmaps[k]->end;
+				c->mmaps[k].offset = e->mmaps[k]->offset;
+			}
+			c->n_mmaps = e->n_mmaps;
+		}
 
 		if (has_static) {
 			c->is_dyn = false;
@@ -1828,6 +1914,7 @@ static int vfmig_restore_init_all_vfs_internal(bool run_phase_b)
 			c->uar_n = e->uctx_uar_table.len / sizeof(uint32_t);
 			c->uar_table = malloc(e->uctx_uar_table.len);
 			if (!c->uar_table) {
+				free(c->mmaps);
 				free(c);
 				goto err;
 			}
@@ -1837,6 +1924,7 @@ static int vfmig_restore_init_all_vfs_internal(bool run_phase_b)
 				c->bfreg_count = malloc(e->uctx_bfreg_count.len);
 				if (!c->bfreg_count) {
 					free(c->uar_table);
+					free(c->mmaps);
 					free(c);
 					goto err;
 				}
@@ -1848,6 +1936,7 @@ static int vfmig_restore_init_all_vfs_internal(bool run_phase_b)
 			if (c->dyn_n) {
 				c->dyn_records = malloc(e->uctx_dyn_uar_records.len);
 				if (!c->dyn_records) {
+					free(c->mmaps);
 					free(c);
 					goto err;
 				}
@@ -1860,9 +1949,9 @@ static int vfmig_restore_init_all_vfs_internal(bool run_phase_b)
 		c->next = vfmig_restored_ctxs;
 		vfmig_restored_ctxs = c;
 		pr_info("vfmig: cached ctxn=%u source_ibdev=%s source_cdev=%s dest_cdev=%s mode=%s "
-			"source_devx_uid=%u (snapshot deferred-open)\n",
+			"source_devx_uid=%u mmaps=%zu owner_pid=%u (snapshot deferred-open)\n",
 			c->source_ctxn, c->source_ibdev, c->source_cdev_path, c->dest_cdev_path,
-			c->is_dyn ? "dyn-UAR" : "static", c->source_devx_uid);
+			c->is_dyn ? "dyn-UAR" : "static", c->source_devx_uid, c->n_mmaps, c->owner_pid);
 	}
 
 done:
@@ -1891,6 +1980,7 @@ void vfmig_restore_fini_close_all(void)
 		free(c->uar_table);
 		free(c->bfreg_count);
 		free(c->dyn_records);
+		free(c->mmaps);
 		free(c);
 	}
 	vfmig_restored_ctxs = NULL;
