@@ -12,7 +12,7 @@
  *   - vfmig_read_image() on a missing image -> success, 0 entries.
  *   - vfmig_append_state_entry() x2 -> vfmig_read_image() -> 2 entries,
  *     every field round-trips byte-for-byte (including the 16-byte
- *     vf_uuid).
+ *     vf_uuid, and one entry's mmaps and owner_pid).
  *   - vfmig_append_state_entry() with an all-zero vf_uuid is refused.
  *   - vfmig_drain_save_fd_to_blob() drains an fd to a blob file with the
  *     right size and contents.
@@ -97,6 +97,11 @@ int main(void)
 	const uint8_t uuid_b[16] = { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
 				     0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
 	const uint8_t uuid_zero[16] = { 0 };
+	const struct vfmig_mmap mmaps_a[2] = {
+		{ .start = 0x7fae5f829000, .end = 0x7fae5f82a000, .offset = 0x900000 },
+		{ .start = 0x7fae5f82b000, .end = 0x7fae5f82c000, .offset = 0x1000 },
+	};
+	const struct vfmig_uctx_image_blob uctx_a = { .mmaps = mmaps_a, .n_mmaps = 2, .owner_pid = 4242 };
 
 	dir = mkdtemp(tmpl);
 	if (!dir) {
@@ -116,7 +121,7 @@ int main(void)
 
 	/* 2. Append two entries, read them back, compare every field. */
 	rc = vfmig_append_state_entry(7, "mlx5_2", "/dev/infiniband/uverbs2", "0000:08:00.0", 3, 0x123, uuid_a,
-				      "mlx5_vfmig-pf0000:08:00.0-vf3.blob", 65536, 39, NULL, NULL);
+				      "mlx5_vfmig-pf0000:08:00.0-vf3.blob", 65536, 39, &uctx_a, NULL);
 	CHECK(rc == 0, "append entry A");
 	rc = vfmig_append_state_entry(9, "mlx5_5", "/dev/infiniband/uverbs5", "0000:08:00.1", 1, 0x456, uuid_b,
 				      "mlx5_vfmig-pf0000:08:00.1-vf1.blob", 131072, 34, NULL, NULL);
@@ -135,6 +140,12 @@ int main(void)
 			      a->vf_uuid.len == 16 && !memcmp(a->vf_uuid.data, uuid_a, 16) && a->has_iova_bits &&
 			      a->iova_bits == 39,
 		      "entry A round-trips all fields");
+		CHECK(a->has_owner_pid && a->owner_pid == 4242 && a->n_mmaps == 2 &&
+			      a->mmaps[0]->start == mmaps_a[0].start && a->mmaps[0]->end == mmaps_a[0].end &&
+			      a->mmaps[0]->offset == mmaps_a[0].offset && a->mmaps[1]->start == mmaps_a[1].start &&
+			      a->mmaps[1]->end == mmaps_a[1].end && a->mmaps[1]->offset == mmaps_a[1].offset,
+		      "entry A round-trips its mmaps and owner_pid");
+		CHECK(!b->has_owner_pid && !b->n_mmaps, "entry B carries no mmaps or owner_pid");
 		CHECK(b->ctxn == 9 && !strcmp(b->ibdev, "mlx5_5") && !strcmp(b->pf_bdf, "0000:08:00.1") &&
 			      b->vf_id == 1 && b->vhca_id == 0x456 &&
 			      !strcmp(b->source_cdev_path, "/dev/infiniband/uverbs5") &&
