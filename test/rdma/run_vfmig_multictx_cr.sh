@@ -20,10 +20,18 @@
 #   tree, one VF each. SPLIT=0 holds both in one process, which relies on
 #   the async event file's fdinfo naming its device.
 #
-# MODE=one_vf: two contexts on VF_A in one process. Restore remaps UAR
-#   VMAs by source cdev path, so more than one context per VF is not
-#   supported: the dump must fail before SAVE naming both ctxns, and the
-#   holder must keep running with both contexts functional.
+# MODE=one_vf: two contexts on VF_A, dumped together and restored
+#   cross-slot onto DST_A. Every context of a VF maps the same cdev, so
+#   restore must route each mapping to its own context from the "mmap:"
+#   lines of the source contexts' fdinfo. Checks:
+#     - the dump writes one record per context, with its mappings, and
+#       SAVEs the VF once; the prerestore LOADs it once;
+#     - after restore, each context's fdinfo lists exactly the mappings
+#       it had on the source (a UAR mapped through the wrong context
+#       moves its line to that context);
+#     - each restored context is functional.
+#   SPLIT=1 (default) holds the contexts in two processes of one tree,
+#   SPLIT=0 in one process.
 #
 # Hardware-only; self-skips to PASS when a precondition is missing. Set
 # VFMIG_CR_HW=1 to turn a skip into a hard failure.
@@ -74,7 +82,7 @@ two_vf)
 	NUMVFS=$(printf '%s\n' "$VF_A" "$VF_B" "$DST_A" "$DST_B" | sort -n | tail -1)
 	;;
 one_vf)
-	NUMVFS="$VF_A"
+	NUMVFS=$(( VF_A > DST_A ? VF_A : DST_A ))
 	;;
 *)
 	echo "FAIL: MODE must be two_vf or one_vf (got '$MODE')" >&2
@@ -168,6 +176,20 @@ ibdev_cdev() {
 }
 
 ibdev_guid() { cat "/sys/class/infiniband/$1/node_guid" 2>/dev/null || true; }
+
+# Write "<pid> <fd> <start>-<end> <offset>" for every "mmap:" line of
+# every fd of pids $3... open on cdev $1 into $2, sorted.
+snapshot_mmaps() {
+	local cdev="$1" out="$2" pid fd
+	shift 2
+	for pid in "$@"; do
+		for fd in /proc/"$pid"/fd/*; do
+			[[ "$(readlink "$fd" 2>/dev/null)" == "$cdev" ]] || continue
+			awk -v p="$pid" -v f="${fd##*/}" '$1 == "mmap:" { print p, f, $2, $3 }' \
+				"/proc/$pid/fdinfo/${fd##*/}"
+		done
+	done | sort >"$out"
+}
 
 # Provision VF $1 as a tracked, migratable source stamped with UUID $2,
 # bind it, and print its ibdev.
@@ -267,30 +289,101 @@ if [[ "$MODE" == "one_vf" ]]; then
 	sect "Provision VF_A (vf_id=$VF_A), hold two contexts on it"
 	UUID_A="$(cat /proc/sys/kernel/random/uuid)"
 	IB_A="$(provision_source "$VF_A" "$UUID_A")"
-	note "VF_A: vf_id=$VF_A ibdev=$IB_A"
+	note "VF_A: vf_id=$VF_A ibdev=$IB_A uuid=$UUID_A"
 
-	systemd-run --scope --quiet --unit="vfmig-multictx-$$" \
-		bash -c "exec </dev/null >'$HLOG' 2>&1; HOLDER_EXTRA_CTX='$IB_A' exec '$HOLDER' '$IB_A' '$SA'" &
+	if [[ "$SPLIT" == "1" ]]; then
+		systemd-run --scope --quiet --unit="vfmig-multictx-$$" \
+			bash -c "exec </dev/null >'$HLOG' 2>&1; '$HOLDER' '$IB_A' '$SB' & exec '$HOLDER' '$IB_A' '$SA'" &
+	else
+		systemd-run --scope --quiet --unit="vfmig-multictx-$$" \
+			bash -c "exec </dev/null >'$HLOG' 2>&1; HOLDER_EXTRA_CTX='$IB_A' exec '$HOLDER' '$IB_A' '$SA'" &
+	fi
 	disown "$!" 2>/dev/null || true
 	PID_A="$(wait_holder_pid "$IB_A" "$SA")" || { cat "$HLOG" >&2 2>/dev/null || true; die "holder did not start"; }
 	PIDS_TO_KILL+=("$PID_A")
 	[[ "$(wait_status "$SA" READY)" == "READY" ]] || { cat "$HLOG" >&2; die "holder failed to reach READY"; }
-	note "holder ready (pid=$PID_A): two contexts on $IB_A"
-
-	sect "criu dump must refuse two contexts on one VF"
-	if "$CRIU" dump -t "$PID_A" -D "$IMG" -v4 -o dump.log --shell-job -L "$SANDBOX" >/dev/null 2>&1; then
-		die "criu dump accepted two contexts on one VF"
+	PID_B=""
+	if [[ "$SPLIT" == "1" ]]; then
+		PID_B="$(wait_holder_pid "$IB_A" "$SB")" || { cat "$HLOG" >&2; die "child holder did not start"; }
+		PIDS_TO_KILL+=("$PID_B")
+		[[ "$(wait_status "$SB" READY)" == "READY" ]] || { cat "$HLOG" >&2; die "child holder failed to reach READY"; }
+		[[ "$(awk '{print $4}' "/proc/$PID_B/stat")" == "$PID_A" ]] \
+			|| die "child holder (pid=$PID_B) is not a child of the root holder (pid=$PID_A)"
+		note "holders ready: root pid=$PID_A and child pid=$PID_B, one context each on $IB_A"
+	else
+		note "holder ready (pid=$PID_A): two contexts on $IB_A"
 	fi
-	grep -qaE "vfmig: dump-uctx: ibdev=$IB_A holds contexts ctxn=[0-9]+ and ctxn=[0-9]+; more than one uverbs context per VF is not supported" "$IMG/dump.log" \
-		|| { tail -60 "$IMG/dump.log" >&2; die "dump failed without naming the second context"; }
-	! grep -qaE "vfmig: captured pf=$PF " "$IMG/dump.log" \
-		|| die "dump ran SAVE_VHCA_STATE despite refusing"
-	note "refused: $(grep -aE 'more than one uverbs context per VF' "$IMG/dump.log" | head -1 | sed 's/^.*vfmig:/vfmig:/')"
 
-	sect "Holder survives the refused dump"
-	kill -0 "$PID_A" 2>/dev/null || die "holder died after the refused dump"
-	functional_check "$PID_A" "$SA" "holder after refused dump"
-	note "both contexts functional after rollback: OK"
+	CDEV_A="$(ibdev_cdev "$IB_A")"
+	snapshot_mmaps "$CDEV_A" "$WORKDIR/mmaps.source" $PID_A $PID_B
+	[[ "$(cut -d' ' -f1,2 "$WORKDIR/mmaps.source" | sort -u | wc -l)" == 2 ]] \
+		|| { cat "$WORKDIR/mmaps.source" >&2; die "want mmap: lines from two contexts of $CDEV_A (kernel without them?)"; }
+	note "source mappings, per context (pid fd start-end offset):"
+	sed 's/^/    /' "$WORKDIR/mmaps.source"
+
+	sect "criu dump (SAVE VF_A with both contexts)"
+	if ! "$CRIU" dump -t "$PID_A" -D "$IMG" -v4 -o dump.log --shell-job -L "$SANDBOX" >/dev/null 2>&1; then
+		tail -80 "$IMG/dump.log" >&2 2>/dev/null || true
+		die "criu dump failed (see $IMG/dump.log)"
+	fi
+	PIDS_TO_KILL=()
+	[[ "$(grep -acE "vfmig: dump-uctx: captured .* ucontext for ibdev=$IB_A ctxn=[0-9]+ .* mmaps=[1-9][0-9]* owner_pid=[0-9]+" "$IMG/dump.log")" == 2 ]] \
+		|| { grep -aE 'vfmig: dump-uctx' "$IMG/dump.log" >&2 || true; die "dump did not capture two contexts of $IB_A with their mappings"; }
+	[[ "$(grep -acE "vfmig: appended state entry ctxn=[0-9]+ ibdev=$IB_A pf=$PF vf_id=$VF_A mmaps=[1-9]" "$IMG/dump.log")" == 2 ]] \
+		|| { grep -aE 'vfmig: appended state entry' "$IMG/dump.log" >&2 || true; die "SAVE did not write one record per context"; }
+	grep -qaE 'vfmig SAVE: claimed_vfs=1 records_written=1 failed=0' "$IMG/dump.log" \
+		|| { grep -aE 'vfmig SAVE|vfmig: captured' "$IMG/dump.log" >&2 || true; die "SAVE did not save VF_A once"; }
+	note "criu dump completed: two context records for VF_A, one blob"
+
+	sect "Recycle the source, stamp DST_A=$DST_A"
+	recycle_slot "$VF_A"
+	DBDF_A="$(vf_bdf "$DST_A")"
+	ensure_dma_domain "$DBDF_A"
+	"$VFMIG_TOOL" "$PF" set_tracked "$DST_A" 1 0
+	"$VFMIG_TOOL" "$PF" set_vf_uuid "$DST_A" "$UUID_A"
+	[[ ! -e "/sys/bus/pci/devices/$DBDF_A/driver" ]] \
+		|| die "destination VF $DBDF_A is already bound before prerestore (expected unbound)"
+
+	sect "Firmware prerestore (LOAD onto DST_A + bind)"
+	FLOG="$WORKDIR/fw_restore.log"
+	"$RESTORE_TOOL" -D "$IMG" -p "$MLX5_SO" >"$FLOG" 2>&1 \
+		|| { cat "$FLOG" >&2 || true; die "firmware prerestore tool returned non-zero"; }
+	[[ "$(grep -acE "vfmig: loaded pf=$PF vf_id=$DST_A \([0-9]+ bytes\)" "$FLOG")" == 1 ]] \
+		|| { cat "$FLOG" >&2; die "LOAD_VHCA_STATE did not run exactly once against dest vf_id=$DST_A"; }
+	DIB_A="$(wait_vf_ibdev "$DBDF_A")" || die "DST_A ($DBDF_A) has no ibdev after prerestore"
+	DCDEV_A="$(ibdev_cdev "$DIB_A")"
+	note "DST_A: vf_id=$DST_A ibdev=$DIB_A cdev=$DCDEV_A"
+
+	sect "criu restore"
+	RLOG="$IMG/restore.log"
+	PIDFILE="$WORKDIR/restored.pid"
+	"$CRIU" restore -D "$IMG" -v4 -o restore.log -d --pidfile "$PIDFILE" --shell-job -L "$SANDBOX" \
+		>/dev/null 2>&1 || { tail -120 "$RLOG" >&2 2>/dev/null || true; die "criu restore failed (see $RLOG)"; }
+	RPID_A="$(cat "$PIDFILE" 2>/dev/null || true)"
+	[[ "$RPID_A" == "$PID_A" ]] || die "criu restore pidfile names '$RPID_A', want $PID_A"
+	PIDS_TO_KILL+=("$RPID_A")
+	kill -0 "$RPID_A" 2>/dev/null || die "restored root (pid=$RPID_A) is not alive"
+	if [[ -n "$PID_B" ]]; then
+		PIDS_TO_KILL+=("$PID_B")
+		kill -0 "$PID_B" 2>/dev/null || die "restored child (pid=$PID_B) is not alive"
+	fi
+	[[ "$(grep -acE "vfmig: open_uverbs_cdev: ctxn=[0-9]+ -> dest_fd=[0-9]+ .* source_ibdev=$IB_A dest_cdev=$DCDEV_A\$" "$RLOG")" -ge 2 ]] \
+		|| { grep -aE 'vfmig: open_uverbs_cdev' "$RLOG" >&2 || true; die "both contexts were not reopened on $DCDEV_A"; }
+	grep -aE 'vfmig: update_vma_map ' "$RLOG" | sed 's/^.*vfmig: /    vfmig: /'
+
+	sect "Each mapping is back on its own context"
+	snapshot_mmaps "$DCDEV_A" "$WORKDIR/mmaps.all" $PID_A $PID_B
+	# Only the fds the source had: any other fd on the cdev is a copy.
+	awk 'NR == FNR { k[$1 " " $2] = 1; next } ($1 " " $2) in k' \
+		"$WORKDIR/mmaps.source" "$WORKDIR/mmaps.all" >"$WORKDIR/mmaps.restored"
+	diff "$WORKDIR/mmaps.source" "$WORKDIR/mmaps.restored" >&2 \
+		|| die "restored contexts' mmap: lines differ from the source's (a UAR mapped through the wrong context?)"
+	note "every context lists exactly the mappings it had on the source"
+
+	sect "Functional check"
+	functional_check "$RPID_A" "$SA" "restored root"
+	[[ -n "$PID_B" ]] && functional_check "$PID_B" "$SB" "restored child"
+	note "every restored context answered: OK"
 	echo
 	echo "PASS"
 	exit 0
