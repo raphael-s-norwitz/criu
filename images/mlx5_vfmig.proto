@@ -229,4 +229,31 @@ message mlx5_vfmig_state_entry {
 	 * Always written; restore refuses a record without it.
 	 */
 	optional uint32		iova_bits		= 17;
+
+	/*
+	 * The context's mappings of its cdev, from the "mmap:" lines the
+	 * kernel prints in the source cdev fd's fdinfo: one per mapping the
+	 * driver made with rdma_user_mmap_io(), in any process. Every
+	 * context of a VF maps the same cdev, often at the same offsets, so
+	 * restore routes each device VMA to the context whose mapping
+	 * covers it. Pages mapped another way, such as mlx5's per-device
+	 * clock info page, are not listed.
+	 */
+	repeated mlx5_vfmig_mmap	mmaps		= 18;
+
+	/*
+	 * Pid, in its own pid namespace, of the process whose fd the
+	 * context was dumped through. Two processes can map their contexts
+	 * of one VF at the same address; restore then picks the one the
+	 * restoring task owns.
+	 */
+	optional uint32		owner_pid		= 19;
+}
+
+/* One "mmap:" line of a uverbs cdev's fdinfo, as /proc/<pid>/maps prints it. */
+message mlx5_vfmig_mmap {
+	required uint64		start		= 1;
+	required uint64		end		= 2;
+	/* Byte offset into the cdev. */
+	required uint64		offset		= 3;
 }

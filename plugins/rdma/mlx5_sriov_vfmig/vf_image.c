@@ -166,10 +166,12 @@ int vfmig_append_state_entry(uint32_t ctxn, const char *ibdev, const char *sourc
 			     const struct vfmig_rx_fence_handles *fence)
 {
 	Mlx5VfmigStateEntry e = MLX5_VFMIG_STATE_ENTRY__INIT;
+	Mlx5VfmigMmap *mmaps = NULL, **mmap_ptrs = NULL;
 	uint8_t zero_uuid[16] = { 0 };
 	int img_dir, fd;
 	void *buf;
-	size_t plen;
+	size_t plen, i;
+	bool packed;
 	uint32_t lenle;
 	struct iovec iov[2];
 
@@ -240,19 +242,45 @@ int vfmig_append_state_entry(uint32_t ctxn, const char *ibdev, const char *sourc
 			e.has_source_devx_uid = 1;
 			e.source_devx_uid = uctx->source_devx_uid;
 		}
+		if (uctx->owner_pid) {
+			e.has_owner_pid = 1;
+			e.owner_pid = uctx->owner_pid;
+		}
+		if (uctx->n_mmaps) {
+			mmaps = calloc(uctx->n_mmaps, sizeof(*mmaps));
+			mmap_ptrs = calloc(uctx->n_mmaps, sizeof(*mmap_ptrs));
+			if (!mmaps || !mmap_ptrs) {
+				pr_err("vfmig: out of memory for %zu mmaps of ctxn=%u\n", uctx->n_mmaps, ctxn);
+				free(mmaps);
+				free(mmap_ptrs);
+				return -1;
+			}
+			for (i = 0; i < uctx->n_mmaps; i++) {
+				mlx5_vfmig_mmap__init(&mmaps[i]);
+				mmaps[i].start = uctx->mmaps[i].start;
+				mmaps[i].end = uctx->mmaps[i].end;
+				mmaps[i].offset = uctx->mmaps[i].offset;
+				mmap_ptrs[i] = &mmaps[i];
+			}
+			e.n_mmaps = uctx->n_mmaps;
+			e.mmaps = mmap_ptrs;
+		}
 	}
 
 	plen = mlx5_vfmig_state_entry__get_packed_size(&e);
+	buf = plen > 0xffffffffu ? NULL : malloc(plen);
+	packed = buf && mlx5_vfmig_state_entry__pack(&e, buf) == plen;
+	free(mmaps);
+	free(mmap_ptrs);
 	if (plen > 0xffffffffu) {
 		pr_err("vfmig: state entry too large (%zu) for u32 prefix\n", plen);
 		return -1;
 	}
-	buf = malloc(plen);
 	if (!buf) {
 		pr_err("vfmig: malloc(%zu) for state entry\n", plen);
 		return -1;
 	}
-	if (mlx5_vfmig_state_entry__pack(&e, buf) != plen) {
+	if (!packed) {
 		pr_err("vfmig: pack returned unexpected size\n");
 		free(buf);
 		return -1;
@@ -291,8 +319,8 @@ int vfmig_append_state_entry(uint32_t ctxn, const char *ibdev, const char *sourc
 	}
 	free(buf);
 
-	pr_info("vfmig: appended state entry ctxn=%u ibdev=%s pf=%s vf_id=%u -> %s\n", ctxn, ibdev, pf_bdf, vf_id,
-		MLX5_VFMIG_IMG_NAME);
+	pr_info("vfmig: appended state entry ctxn=%u ibdev=%s pf=%s vf_id=%u mmaps=%zu owner_pid=%u -> %s\n", ctxn,
+		ibdev, pf_bdf, vf_id, uctx ? uctx->n_mmaps : 0, uctx ? uctx->owner_pid : 0, MLX5_VFMIG_IMG_NAME);
 	return 0;
 }
 

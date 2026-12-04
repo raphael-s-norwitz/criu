@@ -303,7 +303,14 @@ void vfmig_report_saves(void);
  * pair {uctx_meta, uctx_uar_table [+ uctx_bfreg_count]} or the dyn
  * buffer uctx_dyn_uar_records is populated for a context-bearing VF;
  * the shaping/validation is the dump hook's job, not this writer's.
+ * @mmaps and @owner_pid go into the record's mmaps and owner_pid.
  */
+struct vfmig_mmap {
+	uint64_t start;
+	uint64_t end;
+	uint64_t offset;
+};
+
 struct vfmig_uctx_image_blob {
 	const void *meta;
 	size_t meta_len;
@@ -315,6 +322,9 @@ struct vfmig_uctx_image_blob {
 	size_t dyn_uar_records_len;
 	uint32_t source_devx_uid;
 	bool has_source_devx_uid;
+	const struct vfmig_mmap *mmaps;
+	size_t n_mmaps;
+	uint32_t owner_pid;
 };
 
 int vfmig_drain_save_fd_to_blob(int save_fd, const char *blob_path, uint64_t *out_size);
