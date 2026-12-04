@@ -63,6 +63,7 @@ struct vfmig_dumped_uctx {
 	uint32_t ctxn;
 	bool is_dyn;
 	uint32_t source_devx_uid;
+	uint32_t owner_pid;
 	char source_cdev_path[PATH_MAX];
 
 	/*
@@ -80,6 +81,10 @@ struct vfmig_dumped_uctx {
 	/* dyn-UAR shape (is_dyn == true) */
 	struct mlx5_ib_vfmig_dyn_uar_record_local *dyn_records;
 	size_t dyn_n;
+
+	/* The context's mappings of its cdev, from its fdinfo. */
+	struct vfmig_mmap *mmaps;
+	size_t n_mmaps;
 };
 
 static void vfmig_dumped_uctx_free(struct vfmig_dumped_uctx *u)
@@ -87,6 +92,7 @@ static void vfmig_dumped_uctx_free(struct vfmig_dumped_uctx *u)
 	free(u->uar_table);
 	free(u->bfreg_count);
 	free(u->dyn_records);
+	free(u->mmaps);
 	free(u);
 }
 
@@ -154,13 +160,80 @@ void vfmig_claimed_clear(void)
 	vfmig_claimed_head = NULL;
 }
 
+/* @pid in its own pid namespace, from the last NSpid field, or @pid without one. */
+static uint32_t vfmig_ns_pid(pid_t pid)
+{
+	char path[64], line[256], *tok, *last = NULL, *save = NULL;
+	uint32_t ns_pid = pid;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	f = fopen(path, "re");
+	if (!f)
+		return ns_pid;
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "NSpid:", 6))
+			continue;
+		for (tok = strtok_r(line + 6, " \t\n", &save); tok; tok = strtok_r(NULL, " \t\n", &save))
+			last = tok;
+		if (last)
+			ns_pid = strtoul(last, NULL, 10);
+		break;
+	}
+	fclose(f);
+	return ns_pid;
+}
+
+/*
+ * The "mmap:" lines of @lfd's fdinfo: every mapping of the context's
+ * cdev, in any process, that the driver made with rdma_user_mmap_io().
+ * Returns 0 with *@out (caller frees) and *@n set, or -1.
+ */
+static int vfmig_read_ctx_mmaps(int lfd, struct vfmig_mmap **out, size_t *n)
+{
+	struct vfmig_mmap *v = NULL, *nv;
+	char path[64], line[256];
+	size_t cnt = 0;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", lfd);
+	f = fopen(path, "re");
+	if (!f) {
+		pr_perror("vfmig: dump-uctx: open %s", path);
+		return -1;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long long start, end, off;
+
+		if (sscanf(line, "mmap: %llx-%llx %llx", &start, &end, &off) != 3)
+			continue;
+		nv = realloc(v, (cnt + 1) * sizeof(*v));
+		if (!nv) {
+			pr_err("vfmig: dump-uctx: out of memory reading %s\n", path);
+			free(v);
+			fclose(f);
+			return -1;
+		}
+		v = nv;
+		v[cnt].start = start;
+		v[cnt].end = end;
+		v[cnt].offset = off;
+		cnt++;
+	}
+	fclose(f);
+	*out = v;
+	*n = cnt;
+	return 0;
+}
+
 /*
  * RDMA_DUMP_UVERBS_CONTEXT hook. Core RDMA dump calls this once per
  * uverbs context it walked, handing us @lfd -- a drained cdev fd that
  * shares the source ucontext's object IDR -- so we can snapshot the
- * ucontext's UAR state via the MLX5_IB_OBJECT_VFMIG QUERY verbs. The
- * snapshot is attached to the matching claimed-VF entry; the
- * RDMA_SAVE_IBDEV hook folds it into that VF's image record.
+ * ucontext's UAR state via the MLX5_IB_OBJECT_VFMIG QUERY verbs, and
+ * its mappings of the cdev from the fd's fdinfo. The snapshot is
+ * attached to the matching claimed-VF entry; the RDMA_SAVE_IBDEV hook
+ * folds it into that VF's image record.
  *
  * The claim hook runs immediately before this one over the same
  * context (both inside core's dump_uverbsfile), so the claimed entry is
@@ -169,8 +242,9 @@ void vfmig_claimed_clear(void)
  * ucontext snapshot is unrestorable).
  *
  * Returns 0 on success (including "not our device" / inactive), -1 on a
- * capture failure that must fail the dump. @kernel_driver_id and @pid
- * are unused -- the fd already targets the right context.
+ * capture failure that must fail the dump. @kernel_driver_id is unused
+ * -- the fd already targets the right context; @pid names its owner in
+ * the record.
  */
 int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kernel_driver_id, uint32_t ctxn, int lfd,
 					       pid_t pid)
@@ -186,7 +260,6 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 	int rc;
 
 	(void)kernel_driver_id;
-	(void)pid;
 
 	if (!vfmig_active)
 		return 0;
@@ -270,15 +343,23 @@ int rdma_mlx5_vfmig_plugin_dump_uverbs_context(const char *ibdev, uint32_t kerne
 
 	snprintf(u->source_cdev_path, sizeof(u->source_cdev_path), "%s", cdev_path);
 	u->ctxn = ctxn;
+	u->owner_pid = vfmig_ns_pid(pid);
+	if (vfmig_read_ctx_mmaps(lfd, &u->mmaps, &u->n_mmaps)) {
+		vfmig_dumped_uctx_free(u);
+		return -1;
+	}
 	c->uctxs = u;
 
 	if (u->meta.flags & MLX5_IB_VFMIG_UCTX_META_F_TDN)
-		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u td=0x%x td_uid=%u\n",
+		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u td=0x%x td_uid=%u "
+			"mmaps=%zu owner_pid=%u\n",
 			u->is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, u->source_devx_uid, u->meta.tdn,
-			u->meta.td_uid);
+			u->meta.td_uid, u->n_mmaps, u->owner_pid);
 	else
-		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u (no td reported)\n",
-			u->is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, u->source_devx_uid);
+		pr_info("vfmig: dump-uctx: captured %s ucontext for ibdev=%s ctxn=%u devx_uid=%u (no td reported) "
+			"mmaps=%zu owner_pid=%u\n",
+			u->is_dyn ? "dyn-UAR" : "static-UAR", ibdev, ctxn, u->source_devx_uid, u->n_mmaps,
+			u->owner_pid);
 	return 0;
 }
 
@@ -1096,6 +1177,9 @@ static void vfmig_uctx_to_blob(const struct vfmig_dumped_uctx *u, struct vfmig_u
 	}
 	b->source_devx_uid = u->source_devx_uid;
 	b->has_source_devx_uid = true;
+	b->mmaps = u->mmaps;
+	b->n_mmaps = u->n_mmaps;
+	b->owner_pid = u->owner_pid;
 }
 
 /*
