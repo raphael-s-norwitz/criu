@@ -72,7 +72,7 @@
  *     the uobject at the source qpn. The QP is destroyed before its CQ
  *     (a live QP pins its CQs).
  *   - Each extra context: register + deregister an MR on its PD, then
- *     poll and destroy its CQ.
+ *     poll and destroy its CQ unless an earlier SIGUSR1 already did.
  * Writes "OK" or "FAIL: ..." to the status file. The runner uses
  * SIGUSR1 after restore to confirm the context is still functional.
  */
@@ -436,6 +436,8 @@ static int verify_extra(struct extra_ctx *e, char *msg, size_t msglen)
 		snprintf(msg, msglen, "FAIL: extra ctx %s: ibv_dereg_mr: %s", e->dev, strerror(errno));
 		return -1;
 	}
+	if (!e->cq)
+		return 0;
 	if (ibv_poll_cq(e->cq, 4, wc) < 0) {
 		snprintf(msg, msglen, "FAIL: extra ctx %s: ibv_poll_cq: %s", e->dev, strerror(errno));
 		return -1;
