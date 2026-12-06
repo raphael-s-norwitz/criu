@@ -1335,6 +1335,16 @@ int rdma_mlx5_vfmig_plugin_update_vma_map(const char *path, const uint64_t addr,
 			return -1;
 		}
 	} else {
+		/*
+		 * The open hook runs before any mapping in a task, so this task
+		 * restored no fd of the context: it shares its source fd with
+		 * another task, or had closed it but kept the mapping.
+		 */
+		if (c->dest_cdev_fd < 0)
+			pr_warn("vfmig: update_vma_map path=%s addr=%#llx: this task holds no fd of ctxn=%u, so "
+				"it is mapped through a context opened here, which stays open in the workload and "
+				"is not the one another task's fd for it has\n",
+				path, (unsigned long long)addr, c->source_ctxn);
 		if (vfmig_ensure_cdev_open(c))
 			return -1;
 		dup_fd = dup(c->dest_cdev_fd);
