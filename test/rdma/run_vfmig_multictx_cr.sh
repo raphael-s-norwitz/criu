@@ -12,6 +12,8 @@
 #   onto DST_A and DST_B. Checks:
 #     - each context is reopened on its own destination cdev (plugin
 #       open_uverbs_cdev log: source ibdev -> dest cdev);
+#     - the restored tree holds exactly the source's uverbs fds, so no
+#       second fd of a context is left in the workload;
 #     - each restored context is functional (holder SIGUSR1 -> OK: PD
 #       MR probe, CQ poll + destroy on every context);
 #     - when the destination VFs have distinct non-zero node GUIDs, each
@@ -26,6 +28,7 @@
 #   lines of the source contexts' fdinfo. Checks:
 #     - the dump writes one record per context, with its mappings, and
 #       SAVEs the VF once; the prerestore LOADs it once;
+#     - the restored tree holds exactly the source's uverbs fds;
 #     - after restore, each context's fdinfo lists exactly the mappings
 #       it had on the source (a UAR mapped through the wrong context
 #       moves its line to that context);
@@ -198,6 +201,29 @@ snapshot_mmaps() {
 	done | sort >"$out"
 }
 
+# Write "<pid> <fd>" for every uverbs cdev fd of pids $2... into $1, sorted.
+snapshot_uverbs_fds() {
+	local out="$1" pid fd
+	shift
+	for pid in "$@"; do
+		for fd in /proc/"$pid"/fd/*; do
+			[[ "$(readlink "$fd" 2>/dev/null)" == /dev/infiniband/uverbs* ]] || continue
+			echo "$pid ${fd##*/}"
+		done
+	done | sort >"$out"
+}
+
+# The restored tree must hold exactly the uverbs fds the source did:
+# an extra one is a context fd the restore left open in the workload.
+check_uverbs_fds() {
+	local source="$1" restored="$2"
+	shift 2
+	snapshot_uverbs_fds "$restored" "$@"
+	diff "$source" "$restored" >&2 \
+		|| die "restored tree's uverbs fds (pid fd) differ from the source's (a context fd left open by the restore?)"
+	note "the restored tree holds exactly the source's $(wc -l <"$source") uverbs fd(s)"
+}
+
 # Provision VF $1 as a tracked, migratable source stamped with UUID $2,
 # bind it, and print its ibdev.
 provision_source() {
@@ -322,6 +348,7 @@ if [[ "$MODE" == "one_vf" ]]; then
 	fi
 
 	CDEV_A="$(ibdev_cdev "$IB_A")"
+	snapshot_uverbs_fds "$WORKDIR/uverbs_fds.source" $PID_A $PID_B
 	snapshot_mmaps "$CDEV_A" "$WORKDIR/mmaps.source" $PID_A $PID_B
 	[[ "$(cut -d' ' -f1,2 "$WORKDIR/mmaps.source" | sort -u | wc -l)" == 2 ]] \
 		|| { cat "$WORKDIR/mmaps.source" >&2; die "want mmap: lines from two contexts of $CDEV_A (kernel without them?)"; }
@@ -385,11 +412,9 @@ if [[ "$MODE" == "one_vf" ]]; then
 			|| { grep -aE 'vfmig: open_uverbs_cdev' "$RLOG" >&2 || true; die "both contexts were not reopened on $DCDEV"; }
 		grep -aE 'vfmig: update_vma_map ' "$RLOG" | sed 's/^.*vfmig: /    vfmig: /'
 
-		sect "hop $hop/$HOPS: each mapping is back on its own context"
-		snapshot_mmaps "$DCDEV" "$IMG/mmaps.all" $PID_A $PID_B
-		# Only the fds the source had: any other fd on the cdev is a copy.
-		awk 'NR == FNR { k[$1 " " $2] = 1; next } ($1 " " $2) in k' \
-			"$WORKDIR/mmaps.source" "$IMG/mmaps.all" >"$IMG/mmaps.restored"
+		sect "hop $hop/$HOPS: no extra context fds, each mapping on its own context"
+		check_uverbs_fds "$WORKDIR/uverbs_fds.source" "$IMG/uverbs_fds.restored" $PID_A $PID_B
+		snapshot_mmaps "$DCDEV" "$IMG/mmaps.restored" $PID_A $PID_B
 		diff "$WORKDIR/mmaps.source" "$IMG/mmaps.restored" >&2 \
 			|| die "restored contexts' mmap: lines differ from the source's (a UAR mapped through the wrong context?)"
 		note "every context lists exactly the mappings it had on the source"
@@ -444,6 +469,7 @@ if [[ "$SPLIT" == "1" ]]; then
 		|| die "child holder (pid=$PID_B) is not a child of the root holder (pid=$PID_A)"
 fi
 note "holders ready: root pid=$PID_A${PID_B:+ child pid=$PID_B}"
+snapshot_uverbs_fds "$WORKDIR/uverbs_fds.source" $PID_A $PID_B
 
 sect "criu dump (SAVE both VFs)"
 if ! "$CRIU" dump -t "$PID_A" -D "$IMG" -v4 -o dump.log --shell-job -L "$SANDBOX" >/dev/null 2>&1; then
@@ -526,6 +552,7 @@ for pair in "$IB_A:$DCDEV_A" "$IB_B:$DCDEV_B"; do
 		|| { grep -aE 'async ev fd' "$RLOG" >&2 || true; die "async event file for ($sib, ctxn=$CTXN_A) not restored"; }
 done
 note "each context reopened on its own destination cdev, with its async event file"
+check_uverbs_fds "$WORKDIR/uverbs_fds.source" "$WORKDIR/uverbs_fds.restored" $RPID_A $PID_B
 
 sect "Functional check"
 functional_check "$RPID_A" "$SA" "restored root"
