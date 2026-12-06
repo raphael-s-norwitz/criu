@@ -102,60 +102,60 @@ static bool rxe_active = false;
 static int rxe_dev_count = 0;
 
 /*
- * Restore-side cache of cdev fds that already carry a kernel ucontext
- * (attached by rxe_send_get_context_restore in open_uverbs_cdev). Keyed
- * by ibdev name so the UPDATE_VMA_MAP path can hand back a dup() of the
- * *same struct file* the per-uobject RESTORE_* ioctls ran on -- the only
- * file whose ufile->ucontext is non-NULL, which is exactly what
- * ib_uverbs_mmap requires (it -EINVALs via ib_uverbs_get_ucontext_file
- * otherwise). Without it, open_filemap() would re-open the cdev through
- * the generic path, mint a fresh ucontext-less ib_uverbs_file, and the
- * pie restorer's mmap of the CQ-ring VMA would die at -EINVAL.
+ * Restore-side record of the ucontexts open_uverbs_cdev opened (attached
+ * by rxe_send_get_context_restore), keyed by ibdev name, so the
+ * UPDATE_VMA_MAP path can hand back a dup() of the *same struct file*
+ * the per-uobject RESTORE_* ioctls ran on -- the only file whose
+ * ufile->ucontext is non-NULL, which is exactly what ib_uverbs_mmap
+ * requires (it -EINVALs via ib_uverbs_get_ucontext_file otherwise).
+ * Without it, open_filemap() would re-open the cdev through the generic
+ * path, mint a fresh ucontext-less ib_uverbs_file, and the pie
+ * restorer's mmap of the CQ-ring VMA would die at -EINVAL.
+ *
+ * It records the context's ctxn rather than an fd: the workload's own fd
+ * for the context, which core has installed by the time the VMAs are
+ * mapped, is the file to dup. An fd kept here would stay open in the
+ * restored task, as no plugin hook runs there after the VMAs to close it.
  *
  * Lifetime: appended in open_uverbs_cdev, freed in fini(RESTORE).
  * Process-local; CRIU restore is single-threaded across these phases,
  * so no locking.
- *
- * The cached dup is parked at >= RXE_CACHED_FD_FLOOR: CRIU installs
- * workload fds with fcntl(F_DUPFD, want) and treats an occupied target
- * slot as a hard error, so a low-numbered cache fd could collide with a
- * dumpee fd. 1024 is comfortably above any plausible small workload fd.
  */
-#define RXE_CACHED_FD_FLOOR 1024
 struct rxe_cdev_cache_entry {
 	char ibdev[64];
-	int fd; /* high-numbered dup of the GET_CONTEXT'd cdev fd */
+	uint32_t ctxn;
 	struct rxe_cdev_cache_entry *next;
 };
 static struct rxe_cdev_cache_entry *rxe_cdev_cache;
 
-static void rxe_cdev_cache_remember(const char *ibdev, int fd)
+static int rxe_cdev_cache_remember(const char *ibdev, uint32_t ctxn)
 {
 	struct rxe_cdev_cache_entry *e;
-
-	if (!ibdev || ibdev[0] == '\0' || fd < 0)
-		return;
 
 	e = calloc(1, sizeof(*e));
 	if (!e) {
 		pr_perror("rxe_cdev_cache_remember(%s)", ibdev);
-		return;
+		return -1;
 	}
 	snprintf(e->ibdev, sizeof(e->ibdev), "%s", ibdev);
-	e->fd = fd;
+	e->ctxn = ctxn;
 	e->next = rxe_cdev_cache;
 	rxe_cdev_cache = e;
-	pr_debug("rxe_cdev_cache: remembered ibdev=%s fd=%d\n", ibdev, fd);
+	pr_debug("rxe_cdev_cache: remembered ibdev=%s ctxn=%u\n", ibdev, ctxn);
+	return 0;
 }
 
-static int rxe_cdev_cache_lookup(const char *ibdev)
+static bool rxe_cdev_cache_lookup(const char *ibdev, uint32_t *ctxn)
 {
 	struct rxe_cdev_cache_entry *e;
 
-	for (e = rxe_cdev_cache; e; e = e->next)
-		if (!strcmp(e->ibdev, ibdev))
-			return e->fd;
-	return -1;
+	for (e = rxe_cdev_cache; e; e = e->next) {
+		if (!strcmp(e->ibdev, ibdev)) {
+			*ctxn = e->ctxn;
+			return true;
+		}
+	}
+	return false;
 }
 
 static void rxe_cdev_cache_drop_all(void)
@@ -164,11 +164,72 @@ static void rxe_cdev_cache_drop_all(void)
 
 	for (e = rxe_cdev_cache; e; e = next) {
 		next = e->next;
-		if (e->fd >= 0)
-			close(e->fd);
 		free(e);
 	}
 	rxe_cdev_cache = NULL;
+}
+
+/* The "ibdev:" and "ctxn:" lines of this task's uverbs fd @fd. Returns 0 or -1. */
+static int rxe_read_fd_ctx(int fd, char ibdev[64], uint32_t *ctxn)
+{
+	bool have_ibdev = false, have_ctxn = false;
+	char path[64], line[256];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+	f = fopen(path, "re");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "ibdev: %63s", ibdev) == 1)
+			have_ibdev = true;
+		else if (sscanf(line, "ctxn: %u", ctxn) == 1)
+			have_ctxn = true;
+	}
+	fclose(f);
+	return have_ibdev && have_ctxn ? 0 : -1;
+}
+
+/* A dup of this task's uverbs fd for context @ctxn on @ibdev, or -1. */
+static int rxe_dup_task_fd(const char *ibdev, uint32_t ctxn)
+{
+	struct dirent *de;
+	int dup_fd = -1;
+	DIR *d;
+
+	d = opendir("/proc/self/fd");
+	if (!d) {
+		pr_perror("opendir /proc/self/fd");
+		return -1;
+	}
+	while ((de = readdir(d))) {
+		char link[PATH_MAX], fd_ibdev[64];
+		char path[64];
+		uint32_t fd_ctxn;
+		ssize_t n;
+		int fd;
+
+		if (de->d_name[0] == '.')
+			continue;
+		fd = atoi(de->d_name);
+		if (fd == dirfd(d))
+			continue;
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+		n = readlink(path, link, sizeof(link) - 1);
+		if (n < 0)
+			continue;
+		link[n] = '\0';
+		if (strncmp(link, "/dev/infiniband/uverbs", 22))
+			continue;
+		if (rxe_read_fd_ctx(fd, fd_ibdev, &fd_ctxn) || fd_ctxn != ctxn || strcmp(fd_ibdev, ibdev))
+			continue;
+		dup_fd = dup(fd);
+		if (dup_fd < 0)
+			pr_perror("dup(task fd=%d) for ibdev=%s ctxn=%u", fd, ibdev, ctxn);
+		break;
+	}
+	closedir(d);
+	return dup_fd;
 }
 
 /*
@@ -465,25 +526,23 @@ static int rdma_rxe_plugin_open_uverbs_cdev(const UverbsFileEntry *uvfe)
 	}
 
 	/*
-	 * Stash a high-numbered dup of the GET_CONTEXT'd fd so the later
-	 * UPDATE_VMA_MAP hook can return a sibling fd on the *same struct
-	 * file* -- dup() shares it, so the ucontext just attached is visible
-	 * through the dup and ib_uverbs_mmap can resolve it when the pie
-	 * restorer mmaps the CQ-ring VMA. The caller-returned fd stays the
-	 * original; CRIU plumbs it into the dumpee fd table and may move or
-	 * close it without disturbing the cached copy. See the cache header
-	 * for the FD_FLOOR parking rationale.
+	 * Record the context so the later UPDATE_VMA_MAP hook can find the
+	 * workload's fd for it (see the cache header).
 	 */
 	{
-		int hi = fcntl(fd, F_DUPFD_CLOEXEC, RXE_CACHED_FD_FLOOR);
+		char fd_ibdev[64];
+		uint32_t ctxn;
 
-		if (hi < 0) {
-			pr_perror("open_uverbs_cdev: F_DUPFD_CLOEXEC(fd=%d, >=%d) for cache (ibdev=%s)", fd,
-				  RXE_CACHED_FD_FLOOR, uvfe->ib_dev);
+		if (rxe_read_fd_ctx(fd, fd_ibdev, &ctxn)) {
+			pr_err("open_uverbs_cdev: no ibdev/ctxn in the fdinfo of fd=%d for ibdev=%s\n", fd,
+			       uvfe->ib_dev);
 			close(fd);
 			return -1;
 		}
-		rxe_cdev_cache_remember(uvfe->ib_dev, hi);
+		if (rxe_cdev_cache_remember(fd_ibdev, ctxn)) {
+			close(fd);
+			return -1;
+		}
 	}
 
 	return fd;
@@ -1382,9 +1441,9 @@ static int rdma_rxe_plugin_restore_uobj_qp_uhw_pack(const RdmaUobjEntry *e, stru
  * We must intercept here rather than let CRIU's generic open_path()
  * reopen the cdev: each fresh open() of the cdev mints an ib_uverbs_file
  * with ucontext == NULL, and ib_uverbs_mmap -EINVALs on that before ever
- * reaching rxe_mmap. Returning a dup() of the cached GET_CONTEXT'd fd
- * hands the pie a sibling on the same struct file, whose ucontext (and
- * thus the RESTORE_CQ-registered ring offset) is visible.
+ * reaching rxe_mmap. Returning a dup() of the task's fd for the recorded
+ * context hands the pie a sibling on the same struct file, whose
+ * ucontext (and thus the RESTORE_CQ-registered ring offset) is visible.
  *
  * The ring offset is unchanged across restore: RESTORE_CQ replays the
  * source vm_pgoff and the kernel echoes it back (verified in
@@ -1402,7 +1461,8 @@ static int rdma_rxe_plugin_update_vma_map(const char *path, const uint64_t addr,
 {
 	struct stat st;
 	char ibdev[64];
-	int cached_fd, dup_fd;
+	uint32_t ctxn;
+	int dup_fd;
 
 	(void)addr;
 
@@ -1416,24 +1476,23 @@ static int rdma_rxe_plugin_update_vma_map(const char *path, const uint64_t addr,
 	if (rxe_chrdev_to_ibdev(st.st_rdev, ibdev, sizeof(ibdev)) < 0)
 		return -ENOTSUP;
 
-	cached_fd = rxe_cdev_cache_lookup(ibdev);
-	if (cached_fd < 0) {
+	if (!rxe_cdev_cache_lookup(ibdev, &ctxn)) {
 		pr_warn("update_vma_map: ibdev=%s not in cache (path=%s); open_uverbs_cdev did not run for this VMA's "
 			"cdev. Falling through.\n",
 			ibdev, path);
 		return -ENOTSUP;
 	}
 
-	dup_fd = dup(cached_fd);
+	dup_fd = rxe_dup_task_fd(ibdev, ctxn);
 	if (dup_fd < 0) {
-		pr_perror("update_vma_map: dup(cached_fd=%d) for ibdev=%s", cached_fd, ibdev);
+		pr_err("update_vma_map: path=%s: this task holds no fd of ibdev=%s ctxn=%u\n", path, ibdev, ctxn);
 		return -1;
 	}
 
 	*new_pgoff = old_pgoff;
 	*plugin_fd = dup_fd;
-	pr_info("update_vma_map: path=%s ibdev=%s pgoff=%#" PRIx64 " -> dest_fd=%d (dup of cached cdev w/ ucontext)\n",
-		path, ibdev, old_pgoff, dup_fd);
+	pr_info("update_vma_map: path=%s ibdev=%s pgoff=%#" PRIx64 " -> dest_fd=%d (dup of the task's fd for ctxn=%u)\n",
+		path, ibdev, old_pgoff, dup_fd, ctxn);
 	return 1;
 }
 
