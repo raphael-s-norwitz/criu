@@ -381,7 +381,7 @@ if [[ "$MODE" == "one_vf" ]]; then
 			PIDS_TO_KILL+=("$PID_B")
 			kill -0 "$PID_B" 2>/dev/null || die "restored child (pid=$PID_B) is not alive"
 		fi
-		[[ "$(grep -acE "vfmig: open_uverbs_cdev: ctxn=[0-9]+ -> dest_fd=[0-9]+ .* source_ibdev=$SRC_IB dest_cdev=$DCDEV\$" "$RLOG")" -ge 2 ]] \
+		[[ "$(grep -acE "vfmig: open_uverbs_cdev: ctxn=[0-9]+ -> dest_fd=[0-9]+ .* source_ibdev=$SRC_IB dest_cdev=$DCDEV( |\$)" "$RLOG")" -ge 2 ]] \
 			|| { grep -aE 'vfmig: open_uverbs_cdev' "$RLOG" >&2 || true; die "both contexts were not reopened on $DCDEV"; }
 		grep -aE 'vfmig: update_vma_map ' "$RLOG" | sed 's/^.*vfmig: /    vfmig: /'
 
@@ -520,7 +520,7 @@ note "restored root pid=$RPID_A${PID_B:+ child pid=$PID_B}"
 
 for pair in "$IB_A:$DCDEV_A" "$IB_B:$DCDEV_B"; do
 	IFS=: read -r sib dcdev <<<"$pair"
-	grep -qaE "vfmig: open_uverbs_cdev: ctxn=$CTXN_A -> dest_fd=[0-9]+ .* source_ibdev=$sib dest_cdev=$dcdev\$" "$RLOG" \
+	grep -qaE "vfmig: open_uverbs_cdev: ctxn=$CTXN_A -> dest_fd=[0-9]+ .* source_ibdev=$sib dest_cdev=$dcdev( |\$)" "$RLOG" \
 		|| { grep -aE 'vfmig: open_uverbs_cdev' "$RLOG" >&2 || true; die "context ($sib, ctxn=$CTXN_A) was not reopened on $dcdev"; }
 	grep -qaE "Opened uverbs async ev fd id 0x[0-9a-f]+ ibdev=$sib ctxn $CTXN_A " "$RLOG" \
 		|| { grep -aE 'async ev fd' "$RLOG" >&2 || true; die "async event file for ($sib, ctxn=$CTXN_A) not restored"; }

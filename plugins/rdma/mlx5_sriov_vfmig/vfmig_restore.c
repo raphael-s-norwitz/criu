@@ -135,10 +135,13 @@ static struct vfmig_restored_vf *vfmig_restored_vf_lookup_by_uuid(const uint8_t 
  * have several; @mmaps and @owner_pid tell their device VMAs apart (see
  * vfmig_ctx_for_vma). Freed by vfmig_restore_fini_close_all().
  *
- * Every entry's destination fd stays open until fini, after all
- * contexts are open: mlx5 refuses a further restore-mode GET_CONTEXT
- * for a LOAD once any context from it has been destroyed, so closing
- * one context of a VF before its siblings are open would fail them.
+ * mlx5 refuses a further restore-mode GET_CONTEXT for a LOAD once any
+ * context from it has been destroyed, so a context must stay alive
+ * until its siblings are open. The cached fd keeps it alive until the
+ * OPEN_UVERBS_CDEV hook hands a dup to the workload, which then holds
+ * it; the hook closes the cached fd there, as the restoring task would
+ * otherwise keep it for good. Later VMAs of the context are mapped
+ * through the workload's fd, found by @dest_ibdev and @dest_ctxn.
  *
  * Exactly one of the two snapshot arms is valid per entry, selected by
  * @is_dyn: the static-UAR (lib_uar_dyn=false) {meta, uar_table,
@@ -151,6 +154,11 @@ struct vfmig_restored_ctx {
 	char source_cdev_path[PATH_MAX];
 	char dest_cdev_path[PATH_MAX];
 	int dest_cdev_fd;
+
+	/* Set once the workload holds the context; @dest_cdev_fd is then -1. */
+	bool handed_off;
+	char dest_ibdev[64];
+	uint32_t dest_ctxn;
 
 	bool is_dyn;
 	/*
@@ -1005,6 +1013,10 @@ static int vfmig_ensure_cdev_open(struct vfmig_restored_ctx *c)
 
 	if (c->dest_cdev_fd >= 0)
 		return 0;
+	if (c->handed_off) {
+		pr_err("vfmig: ctxn=%u was already handed to the workload; cannot open it again\n", c->source_ctxn);
+		return -1;
+	}
 
 	fd = open(c->dest_cdev_path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
@@ -1144,7 +1156,8 @@ static int vfmig_ensure_cdev_open(struct vfmig_restored_ctx *c)
 
 	/*
 	 * Parked, not closed: it must outlive every sibling context's open
-	 * (see struct vfmig_restored_ctx). Only fini closes it.
+	 * (see struct vfmig_restored_ctx). The OPEN_UVERBS_CDEV hook closes
+	 * it once the workload holds the context, or else fini does.
 	 */
 	fd = vfmig_park_fd_high(fd);
 	if (fd < 0)
@@ -1156,13 +1169,81 @@ static int vfmig_ensure_cdev_open(struct vfmig_restored_ctx *c)
 	return 0;
 }
 
+/* The "ibdev:" and "ctxn:" lines of this task's uverbs fd @fd. Returns 0 or -1. */
+static int vfmig_read_fd_ctx(int fd, char ibdev[64], uint32_t *ctxn)
+{
+	bool have_ibdev = false, have_ctxn = false;
+	char path[64], line[256];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+	f = fopen(path, "re");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "ibdev: %63s", ibdev) == 1)
+			have_ibdev = true;
+		else if (sscanf(line, "ctxn: %u", ctxn) == 1)
+			have_ctxn = true;
+	}
+	fclose(f);
+	return have_ibdev && have_ctxn ? 0 : -1;
+}
+
+/*
+ * A dup of the workload's fd for handed-off context @c: the uverbs fd in
+ * this task whose fdinfo names @c's destination ibdev and ctxn. Returns
+ * the fd, or -1 if this task holds none.
+ */
+static int vfmig_dup_workload_fd(const struct vfmig_restored_ctx *c)
+{
+	struct dirent *de;
+	int dup_fd = -1;
+	DIR *d;
+
+	d = opendir("/proc/self/fd");
+	if (!d) {
+		pr_perror("vfmig: opendir /proc/self/fd");
+		return -1;
+	}
+	while ((de = readdir(d))) {
+		char link[PATH_MAX], ibdev[64];
+		char path[64];
+		uint32_t ctxn;
+		ssize_t n;
+		int fd;
+
+		if (de->d_name[0] == '.')
+			continue;
+		fd = atoi(de->d_name);
+		if (fd == dirfd(d))
+			continue;
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+		n = readlink(path, link, sizeof(link) - 1);
+		if (n < 0)
+			continue;
+		link[n] = '\0';
+		if (strcmp(link, c->dest_cdev_path))
+			continue;
+		if (vfmig_read_fd_ctx(fd, ibdev, &ctxn) || ctxn != c->dest_ctxn || strcmp(ibdev, c->dest_ibdev))
+			continue;
+		dup_fd = dup(fd);
+		if (dup_fd < 0)
+			pr_perror("vfmig: dup(workload fd=%d) for ctxn=%u", fd, c->source_ctxn);
+		break;
+	}
+	closedir(d);
+	return dup_fd;
+}
+
 /*
  * RDMA_OPEN_UVERBS_CDEV hook. Core RDMA restore dispatches each source
  * uverbs-file image entry to the plugin that claimed its driver; we map
  * the entry to a cached destination context by its source (ibdev, ctxn),
  * lazily open + replay the ucontext (vfmig_ensure_cdev_open) on first
  * use, and return a dup'd fd for core to install as the workload's
- * uverbs fd.
+ * uverbs fd. The workload's fd then keeps the context alive, so the
+ * cached fd is closed here (see struct vfmig_restored_ctx).
  *
  * Returns the (non-negative) fd on success, -1 on any failure.
  */
@@ -1190,14 +1271,24 @@ int rdma_mlx5_vfmig_plugin_open_uverbs_cdev(const UverbsFileEntry *uvfe)
 	if (vfmig_ensure_cdev_open(c))
 		return -1;
 
+	if (vfmig_read_fd_ctx(c->dest_cdev_fd, c->dest_ibdev, &c->dest_ctxn)) {
+		pr_err("vfmig: open_uverbs_cdev: no ibdev/ctxn in the fdinfo of cached fd=%d for ctxn=%u\n",
+		       c->dest_cdev_fd, uvfe->ctxn);
+		return -1;
+	}
+
 	dup_fd = dup(c->dest_cdev_fd);
 	if (dup_fd < 0) {
 		pr_perror("vfmig: dup(dest_cdev_fd=%d) for ctxn=%u", c->dest_cdev_fd, uvfe->ctxn);
 		return -1;
 	}
 
-	pr_info("vfmig: open_uverbs_cdev: ctxn=%u -> dest_fd=%d (dup of cached fd=%d) source_ibdev=%s dest_cdev=%s\n",
-		uvfe->ctxn, dup_fd, c->dest_cdev_fd, c->source_ibdev, c->dest_cdev_path);
+	pr_info("vfmig: open_uverbs_cdev: ctxn=%u -> dest_fd=%d (dup of cached fd=%d, closed) source_ibdev=%s "
+		"dest_cdev=%s dest_ibdev=%s dest_ctxn=%u\n",
+		uvfe->ctxn, dup_fd, c->dest_cdev_fd, c->source_ibdev, c->dest_cdev_path, c->dest_ibdev, c->dest_ctxn);
+	close(c->dest_cdev_fd);
+	c->dest_cdev_fd = -1;
+	c->handed_off = true;
 	return dup_fd;
 }
 
@@ -1235,19 +1326,29 @@ int rdma_mlx5_vfmig_plugin_update_vma_map(const char *path, const uint64_t addr,
 	if (!c)
 		return -ENOTSUP;
 
-	if (vfmig_ensure_cdev_open(c))
-		return -1;
-
-	dup_fd = dup(c->dest_cdev_fd);
-	if (dup_fd < 0) {
-		pr_perror("vfmig: dup(dest_cdev_fd=%d) for path=%s", c->dest_cdev_fd, path);
-		return -1;
+	if (c->handed_off) {
+		dup_fd = vfmig_dup_workload_fd(c);
+		if (dup_fd < 0) {
+			pr_err("vfmig: update_vma_map path=%s addr=%#llx: ctxn=%u was handed to a workload fd this "
+			       "task does not hold (dest_ibdev=%s dest_ctxn=%u)\n",
+			       path, (unsigned long long)addr, c->source_ctxn, c->dest_ibdev, c->dest_ctxn);
+			return -1;
+		}
+	} else {
+		if (vfmig_ensure_cdev_open(c))
+			return -1;
+		dup_fd = dup(c->dest_cdev_fd);
+		if (dup_fd < 0) {
+			pr_perror("vfmig: dup(dest_cdev_fd=%d) for path=%s", c->dest_cdev_fd, path);
+			return -1;
+		}
 	}
 
 	*new_pgoff = old_pgoff;
 	*plugin_fd = dup_fd;
-	pr_info("vfmig: update_vma_map path=%s addr=%#llx pgoff=%#llx -> dest_fd=%d ctxn=%u (dup of cached; %s)\n",
-		path, (unsigned long long)addr, (unsigned long long)old_pgoff, dup_fd, c->source_ctxn, why);
+	pr_info("vfmig: update_vma_map path=%s addr=%#llx pgoff=%#llx -> dest_fd=%d ctxn=%u (dup of %s; %s)\n",
+		path, (unsigned long long)addr, (unsigned long long)old_pgoff, dup_fd, c->source_ctxn,
+		c->handed_off ? "workload fd" : "cached", why);
 	return 1;
 }
 
