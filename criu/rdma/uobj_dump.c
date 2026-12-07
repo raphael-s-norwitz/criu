@@ -451,13 +451,25 @@ static int rdma_query_default_async(const struct rdma_dumped_ufile *uf, uint32_t
 	return ioctl(uf->holder_uctx_fd, RDMA_VERBS_IOCTL, &cmd) < 0 ? -errno : 0;
 }
 
+/* The objects with event state: CQs and QPs. */
+static const char *uobj_event_obj_name(int type)
+{
+	switch (type) {
+	case R3_UOBJ_TYPE__R3UT_CQ:
+		return "CQ";
+	case R3_UOBJ_TYPE__R3UT_QP:
+		return "QP";
+	}
+	return NULL;
+}
+
 /*
  * CHECKPOINT_QUERY_EVENTS on @cmd_fd (a dup sharing the dumpee's
- * ucontext) for the CQ (@is_cq) or QP at ufile handle @handle. Core
+ * ucontext) for the CQ or QP (@type) at ufile handle @handle. Core
  * uverb, so driver-agnostic; @driver_id must still match the context.
  * Returns 0 or -errno.
  */
-static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, bool is_cq, uint32_t handle,
+static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, int type, uint32_t handle,
 				  struct rdma_uobj_events *resp)
 {
 	struct {
@@ -470,8 +482,16 @@ static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, bool is_cq, ui
 	cmd.hdr.method_id = UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS;
 	cmd.hdr.driver_id = driver_id;
 
-	cmd.attrs[0].attr_id = is_cq ? UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE :
-				       UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE;
+	switch (type) {
+	case R3_UOBJ_TYPE__R3UT_CQ:
+		cmd.attrs[0].attr_id = UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE;
+		break;
+	case R3_UOBJ_TYPE__R3UT_QP:
+		cmd.attrs[0].attr_id = UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE;
+		break;
+	default:
+		return -EINVAL;
+	}
 	cmd.attrs[0].flags = UVERBS_ATTR_F_MANDATORY;
 	cmd.attrs[0].data = handle;
 
@@ -487,16 +507,17 @@ static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, bool is_cq, ui
 }
 
 /*
- * Read @what's (a CQ or QP at @handle) event state into @ev, refusing an
- * object with no async event file: its events are dropped on the
- * source, and RESTORE_CQ / RESTORE_QP need one.
+ * Read the event state of the CQ or QP (@type) at @handle into @ev,
+ * refusing an object with no async event file: its events are dropped
+ * on the source, and the restore verbs need one.
  */
-static int uobj_capture_events(const struct rdma_dumped_ufile *uf, const char *what, bool is_cq, uint32_t handle,
+static int uobj_capture_events(const struct rdma_dumped_ufile *uf, int type, uint32_t handle,
 			       struct rdma_uobj_events *ev)
 {
+	const char *what = uobj_event_obj_name(type);
 	int rc;
 
-	rc = rdma_query_uobj_events(uf->holder_uctx_fd, uf->kernel_driver_id, is_cq, handle, ev);
+	rc = rdma_query_uobj_events(uf->holder_uctx_fd, uf->kernel_driver_id, type, handle, ev);
 	if (rc) {
 		pr_err("uobj DAG: CHECKPOINT_QUERY_EVENTS(%s handle=%u) on ibdev=%s ctxn=%u failed: %s%s\n", what,
 		       handle, uf->ibdev, uf->ctxn, strerror(-rc),
@@ -1258,7 +1279,7 @@ static int uobj_cq_cb(const struct rdma_nl_res_entry *e, void *arg)
 	pe.cq = &attrs;
 
 	/* Rewritten at emit from the state read after the suspend. */
-	if (uobj_capture_events(uf, "CQ", true, e->ufile_handle, &ev))
+	if (uobj_capture_events(uf, R3_UOBJ_TYPE__R3UT_CQ, e->ufile_handle, &ev))
 		return (w->err = -1);
 	uobj_cq_set_events(&attrs, &ev);
 
@@ -1358,7 +1379,7 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 		return (w->err = -1);
 	}
 
-	if (uobj_capture_events(uf, "QP", false, e->ufile_handle, &ev))
+	if (uobj_capture_events(uf, R3_UOBJ_TYPE__R3UT_QP, e->ufile_handle, &ev))
 		return (w->err = -1);
 
 	rdma_uobj_entry__init(&pe);
@@ -1660,12 +1681,11 @@ int rdma_capture_event_state(void)
 	}
 
 	list_for_each_entry(c, &rdma_captured_uobjs, link) {
-		bool is_cq = c->type == R3_UOBJ_TYPE__R3UT_CQ;
-		const char *what = is_cq ? "CQ" : "QP";
+		const char *what = uobj_event_obj_name(c->type);
 
-		if (!is_cq && c->type != R3_UOBJ_TYPE__R3UT_QP)
+		if (!what)
 			continue;
-		if (uobj_capture_events(c->uf, what, is_cq, c->handle, &c->ev))
+		if (uobj_capture_events(c->uf, c->type, c->handle, &c->ev))
 			return -1;
 		c->has_ev = true;
 		pr_info("uobj DAG: %s handle=%u ibdev=%s ctxn=%u events: async_file_id=%u comp_channel_id=%u "
@@ -1709,7 +1729,7 @@ static int uobj_check_event_files(void)
 	}
 
 	list_for_each_entry(c, &rdma_captured_uobjs, link) {
-		const char *what = c->type == R3_UOBJ_TYPE__R3UT_CQ ? "CQ" : "QP";
+		const char *what = uobj_event_obj_name(c->type);
 
 		if (!c->has_ev)
 			continue;

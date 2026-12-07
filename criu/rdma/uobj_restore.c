@@ -531,14 +531,16 @@ struct uobj_events {
 
 static int uobj_resolve_events(const RdmaUobjEntry *e, struct uobj_events *ev)
 {
-	bool is_cq = e->type == R3_UOBJ_TYPE__R3UT_CQ;
 	const RdmaCqAttrs *cq = e->cq;
 	const RdmaQpAttrs *qp = e->qp;
 	uint32_t async_file_id, comp_channel_id = 0;
+	const char *what;
 
 	memset(ev, 0, sizeof(*ev));
 	ev->async_fd = ev->comp_fd = -1;
-	if (is_cq) {
+	switch (e->type) {
+	case R3_UOBJ_TYPE__R3UT_CQ:
+		what = "CQ";
 		if (!cq || !cq->has_async_file_id || !cq->has_comp_channel_id || !cq->has_async_events_reported ||
 		    !cq->has_comp_events_reported || !cq->has_comp_events_queued)
 			goto missing;
@@ -547,23 +549,29 @@ static int uobj_resolve_events(const RdmaUobjEntry *e, struct uobj_events *ev)
 		ev->async_events_reported = cq->async_events_reported;
 		ev->comp_events_reported = cq->comp_events_reported;
 		ev->comp_events_queued = cq->comp_events_queued;
-	} else {
+		break;
+	case R3_UOBJ_TYPE__R3UT_QP:
+		what = "QP";
 		if (!qp || !qp->has_async_file_id || !qp->has_async_events_reported)
 			goto missing;
 		async_file_id = qp->async_file_id;
 		ev->async_events_reported = qp->async_events_reported;
+		break;
+	default:
+		pr_err("uobj DAG: handle=%u: uobject type %d has no event state\n", e->ufile_handle, e->type);
+		return -1;
 	}
 
 	ev->async_fd = rdma_restored_event_file_fd(e->ufile_id, async_file_id, false);
 	if (ev->async_fd >= 0 && comp_channel_id)
 		ev->comp_fd = rdma_restored_event_file_fd(e->ufile_id, comp_channel_id, true);
 	if (ev->async_fd < 0 || (comp_channel_id && ev->comp_fd < 0)) {
-		pr_err("uobj DAG: %s handle=%u names that event file\n", is_cq ? "CQ" : "QP", e->ufile_handle);
+		pr_err("uobj DAG: %s handle=%u names that event file\n", what, e->ufile_handle);
 		return -1;
 	}
 	return 0;
 missing:
-	pr_err("uobj DAG: %s handle=%u: image lacks its event state; re-dump with current criu\n", is_cq ? "CQ" : "QP",
+	pr_err("uobj DAG: %s handle=%u: image lacks its event state; re-dump with current criu\n", what,
 	       e->ufile_handle);
 	return -1;
 }
