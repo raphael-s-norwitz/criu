@@ -1029,27 +1029,20 @@ out_free_uhw:
 	return rc;
 }
 
-/*
- * Restore one QP: resolve its parent-PD / send-CQ / recv-CQ xrefs to the
- * destination handles those uobjects were reinstalled at (through the
- * per-ufile handle map the PD and CQ passes populated), then reinstall
- * the QP at the ufile_handle the dump captured. Synchronous on cmd_fd
- * (master side) like RESTORE_CQ -- see rdma_send_restore_qp.
- */
-static int uobj_restore_qp(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobjEntry *e,
-			   const struct uobj_handle_map *m)
+/* The destination handles of the objects a QP binds. */
+struct uobj_qp_binds {
+	uint32_t pd_handle;
+	uint32_t send_cq_handle;
+	uint32_t recv_cq_handle;
+};
+
+/* Resolve QP entry @e's parent PD and CQ xrefs through @m. */
+static int uobj_resolve_qp_xrefs(const RdmaUobjEntry *e, const struct uobj_handle_map *m, struct uobj_qp_binds *b)
 {
 	uint32_t pd_handle = 0, send_cq_handle = 0, recv_cq_handle = 0;
 	bool have_pd = false, have_scq = false, have_rcq = false;
-	int rc;
 
-	if (!e->has_ufile_handle) {
-		pr_err("uobj DAG: QP entry (restrack_id=%u) has no ufile_handle; cannot restore (dump ran on a "
-		       "pre-K8a kernel)\n",
-		       e->has_restrack_id ? e->restrack_id : 0);
-		return -1;
-	}
-
+	memset(b, 0, sizeof(*b));
 	for (size_t k = 0; k < e->n_xref; k++) {
 		const RdmaUobjXref *xr = e->xref[k];
 
@@ -1100,16 +1093,43 @@ static int uobj_restore_qp(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobj
 		       e->ufile_handle, have_pd, have_scq, have_rcq);
 		return -1;
 	}
+	b->pd_handle = pd_handle;
+	b->send_cq_handle = send_cq_handle;
+	b->recv_cq_handle = recv_cq_handle;
+	return 0;
+}
 
-	rc = rdma_send_restore_qp(cmd_fd, e->hw_driver_id, kernel_driver_id, e, pd_handle, send_cq_handle,
-				  recv_cq_handle);
+/*
+ * Restore one QP: resolve its parent-PD / send-CQ / recv-CQ xrefs to the
+ * destination handles those uobjects were reinstalled at (through the
+ * per-ufile handle map the PD and CQ passes populated), then reinstall
+ * the QP at the ufile_handle the dump captured. Synchronous on cmd_fd
+ * (master side) like RESTORE_CQ -- see rdma_send_restore_qp.
+ */
+static int uobj_restore_qp(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobjEntry *e,
+			   const struct uobj_handle_map *m)
+{
+	struct uobj_qp_binds b;
+	int rc;
+
+	if (!e->has_ufile_handle) {
+		pr_err("uobj DAG: QP entry (restrack_id=%u) has no ufile_handle; cannot restore (dump ran on a "
+		       "pre-K8a kernel)\n",
+		       e->has_restrack_id ? e->restrack_id : 0);
+		return -1;
+	}
+	if (uobj_resolve_qp_xrefs(e, m, &b))
+		return -1;
+
+	rc = rdma_send_restore_qp(cmd_fd, e->hw_driver_id, kernel_driver_id, e, b.pd_handle, b.send_cq_handle,
+				  b.recv_cq_handle);
 	if (rc) {
 		pr_err("uobj DAG: RESTORE_QP handle=%u on cmd_fd=%d driver=%u failed: %d (%s)\n", e->ufile_handle,
 		       cmd_fd, kernel_driver_id, rc, strerror(rc < 0 ? -rc : rc));
 		return -1;
 	}
 	pr_debug("uobj DAG: RESTORE_QP handle=%u ok (cmd_fd=%d driver=%u pd=%u scq=%u rcq=%u)\n", e->ufile_handle,
-		 cmd_fd, kernel_driver_id, pd_handle, send_cq_handle, recv_cq_handle);
+		 cmd_fd, kernel_driver_id, b.pd_handle, b.send_cq_handle, b.recv_cq_handle);
 	return 0;
 }
 
@@ -1173,8 +1193,7 @@ static int uobj_prepare_qp(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 {
 	const RdmaQpAttrs *attrs = e->qp;
 	const RdmaQpCap *qcap;
-	uint32_t pd_handle = 0, send_cq_handle = 0, recv_cq_handle = 0;
-	bool have_pd = false, have_scq = false, have_rcq = false;
+	struct uobj_qp_binds b;
 	uint8_t uhw_in_buf[RST_RDMA_QP_UHW_IN_MAX];
 	uint32_t uhw_in_len = 0;
 	struct rdma_pending_qp *p;
@@ -1202,57 +1221,8 @@ static int uobj_prepare_qp(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 		return -1;
 	}
 
-	/* Resolve the PD / send-CQ / recv-CQ xrefs -- mirror uobj_restore_qp. */
-	for (size_t k = 0; k < e->n_xref; k++) {
-		const RdmaUobjXref *xr = e->xref[k];
-
-		switch (xr->role) {
-		case R3_XREF_ROLE__R3XR_PARENT_PD:
-			if (xr->target_type != R3_UOBJ_TYPE__R3UT_PD) {
-				pr_err("uobj DAG: QP handle=%u parent xref has non-PD target_type %u\n",
-				       e->ufile_handle, xr->target_type);
-				return -1;
-			}
-			if (!handle_map_lookup(m, R3_UOBJ_TYPE__R3UT_PD, xr->target_restrack_id, &pd_handle)) {
-				pr_err("uobj DAG: QP handle=%u parent PD (restrack_id=%u) not restored / "
-				       "unresolvable\n",
-				       e->ufile_handle, xr->target_restrack_id);
-				return -1;
-			}
-			have_pd = true;
-			break;
-		case R3_XREF_ROLE__R3XR_SEND_CQ:
-		case R3_XREF_ROLE__R3XR_RECV_CQ:
-			if (xr->target_type != R3_UOBJ_TYPE__R3UT_CQ) {
-				pr_err("uobj DAG: QP handle=%u %s xref has non-CQ target_type %u\n", e->ufile_handle,
-				       xr->role == R3_XREF_ROLE__R3XR_SEND_CQ ? "send-CQ" : "recv-CQ",
-				       xr->target_type);
-				return -1;
-			}
-			if (!handle_map_lookup(m, R3_UOBJ_TYPE__R3UT_CQ, xr->target_restrack_id,
-					       xr->role == R3_XREF_ROLE__R3XR_SEND_CQ ? &send_cq_handle :
-											&recv_cq_handle)) {
-				pr_err("uobj DAG: QP handle=%u %s (restrack_id=%u) not restored / unresolvable\n",
-				       e->ufile_handle,
-				       xr->role == R3_XREF_ROLE__R3XR_SEND_CQ ? "send-CQ" : "recv-CQ",
-				       xr->target_restrack_id);
-				return -1;
-			}
-			if (xr->role == R3_XREF_ROLE__R3XR_SEND_CQ)
-				have_scq = true;
-			else
-				have_rcq = true;
-			break;
-		default:
-			break;
-		}
-	}
-
-	if (!have_pd || !have_scq || !have_rcq) {
-		pr_err("uobj DAG: QP handle=%u missing an xref (parent_pd=%d send_cq=%d recv_cq=%d)\n",
-		       e->ufile_handle, have_pd, have_scq, have_rcq);
+	if (uobj_resolve_qp_xrefs(e, m, &b))
 		return -1;
-	}
 	if (uobj_resolve_events(e, &ev))
 		return -1;
 
@@ -1313,9 +1283,9 @@ static int uobj_prepare_qp(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	p->ufile_id = ufile_id;
 	p->kernel_driver_id = kernel_driver_id;
 	p->target_handle = e->ufile_handle;
-	p->pd_handle = pd_handle;
-	p->send_cq_handle = send_cq_handle;
-	p->recv_cq_handle = recv_cq_handle;
+	p->pd_handle = b.pd_handle;
+	p->send_cq_handle = b.send_cq_handle;
+	p->recv_cq_handle = b.recv_cq_handle;
 	p->qp_type = attrs->qp_type;
 	p->qp_state = attrs->state;
 	p->user_handle = attrs->has_user_handle ? attrs->user_handle : 0;
@@ -1335,7 +1305,7 @@ static int uobj_prepare_qp(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	list_add_tail(&p->link, &rdma_pending_qps);
 
 	pr_info("uobj DAG: QP handle=%u queued for pie: pd=%u scq=%u rcq=%u type=%u state=%u uhw_in=%u\n",
-		e->ufile_handle, pd_handle, send_cq_handle, recv_cq_handle, (unsigned)p->qp_type,
+		e->ufile_handle, b.pd_handle, b.send_cq_handle, b.recv_cq_handle, (unsigned)p->qp_type,
 		(unsigned)p->qp_state, uhw_in_len);
 
 	return 0;
