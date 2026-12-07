@@ -114,6 +114,15 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_drive
 					pid_t pid, RdmaQpAttrs *qp_attrs, ProtobufCBinaryData *plugin_blob);
 
 /*
+ * Per-SRQ dump capture, the RDMA_DUMP_UOBJ_SRQ hook: QUERY_SRQs the
+ * restore payload (WQE buffer / doorbell source VAs, FW srqn, ring
+ * geometry) into @plugin_blob.
+ */
+int rdma_mlx5_vfmig_plugin_dump_uobj_srq(const char *ibdev, uint32_t kernel_driver_id, int lfd,
+					 uint32_t ufile_handle, pid_t pid, const RdmaSrqAttrs *srq_attrs,
+					 ProtobufCBinaryData *plugin_blob);
+
+/*
  * vfmig_uverbs.c -- mlx5 ucontext uverbs-ioctl QUERY wrappers. Pure
  * marshaling over MLX5_IB_OBJECT_VFMIG; no plugin state.
  *
@@ -146,6 +155,8 @@ int vfmig_query_qp(int fd, uint32_t qp_handle, struct mlx5_ib_restore_qp_req_loc
 		   uint64_t *user_handle_out, uint32_t *create_flags_out);
 int vfmig_query_qp_sq(int fd, uint32_t qp_handle, struct mlx5_ib_vfmig_qp_sq_psn_local *psn_out,
 		      struct mlx5_ib_vfmig_qp_sq_state_local *state_out);
+int vfmig_query_srq(int fd, uint32_t srq_handle, struct mlx5_ib_restore_srq_req_local *blob_out,
+		    uint64_t *user_handle_out);
 
 /*
  * Restore-side ucontext replay (static-UAR mode). Mirror of the QUERY
@@ -431,6 +442,14 @@ int rdma_mlx5_vfmig_plugin_restore_uobj_cq_uhw_pack(const RdmaUobjEntry *e, stru
  * VAs, FW qpn, WQ sizing), validating the blob before it does.
  */
 int rdma_mlx5_vfmig_plugin_restore_uobj_qp_uhw_pack(const RdmaUobjEntry *e, struct rdma_uhw_spec *uhw);
+
+/*
+ * Per-SRQ restore UHW pack, the RDMA_RESTORE_UOBJ_SRQ_UHW_PACK hook: the
+ * 40-byte blob captured at dump is the struct mlx5_ib_restore_srq_req
+ * RESTORE_SRQ expects in UHW_IN; it is validated against the entry's core
+ * sizes first.
+ */
+int rdma_mlx5_vfmig_plugin_restore_uobj_srq_uhw_pack(const RdmaUobjEntry *e, struct rdma_uhw_spec *uhw);
 
 /*
  * Per-CQ restore timing. rdma_mlx5_vfmig_plugin_restore_uobj_cq_needs_pie()

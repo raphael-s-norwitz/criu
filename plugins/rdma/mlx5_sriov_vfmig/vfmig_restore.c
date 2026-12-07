@@ -1596,6 +1596,68 @@ int rdma_mlx5_vfmig_plugin_restore_uobj_qp_uhw_pack(const RdmaUobjEntry *e, stru
 	return 0;
 }
 
+_Static_assert(sizeof(struct mlx5_ib_restore_srq_req_local) == 40,
+	       "mlx5_ib_restore_srq_req_local must be 40 bytes (kernel UAPI)");
+
+/*
+ * RDMA_RESTORE_UOBJ_SRQ_UHW_PACK hook: the per-SRQ plugin_blob is the
+ * RESTORE_SRQ UHW_IN verbatim. Core issues the verb in the pie, where the
+ * WQE buffer and doorbell pages are mapped. Core owns uhw->in_buf.
+ *
+ * Returns 0 on success, -errno on a malformed blob or OOM.
+ */
+int rdma_mlx5_vfmig_plugin_restore_uobj_srq_uhw_pack(const RdmaUobjEntry *e, struct rdma_uhw_spec *uhw)
+{
+	const struct mlx5_ib_restore_srq_req_local *pb;
+	const RdmaSrqAttrs *a;
+	void *inbuf;
+
+	if (!e || !uhw || !e->srq)
+		return -EINVAL;
+	a = e->srq;
+
+	if (!e->has_plugin_blob || e->plugin_blob.len != sizeof(*pb)) {
+		pr_err("vfmig: RESTORE_SRQ_UHW_PACK ufile_handle=%u: plugin_blob len=%zu, expected %zu\n",
+		       e->has_ufile_handle ? e->ufile_handle : 0, e->has_plugin_blob ? e->plugin_blob.len : (size_t)0,
+		       sizeof(*pb));
+		return -EINVAL;
+	}
+	pb = (const struct mlx5_ib_restore_srq_req_local *)e->plugin_blob.data;
+
+	/*
+	 * The kernel re-checks these and the WQE geometry; catching them
+	 * here names the field instead of an -EINVAL from the pie.
+	 */
+	if (pb->srqn == 0 || (pb->srqn & ~0xffffffU) || !pb->buf_addr || !pb->db_addr || pb->reserved ||
+	    (pb->flags & ~MLX5_SRQ_FLAG_SIGNATURE_LOCAL) || pb->max_wr < 2 || (pb->max_wr & (pb->max_wr - 1)) ||
+	    !pb->max_gs) {
+		pr_err("vfmig: RESTORE_SRQ_UHW_PACK ufile_handle=%u: bad blob (srqn=%u buf=%#llx db=%#llx "
+		       "max_wr=%u max_gs=%u flags=%#x reserved=%u)\n",
+		       e->has_ufile_handle ? e->ufile_handle : 0, pb->srqn, (unsigned long long)pb->buf_addr,
+		       (unsigned long long)pb->db_addr, pb->max_wr, pb->max_gs, pb->flags, pb->reserved);
+		return -EINVAL;
+	}
+	if (!a->has_max_wr || !a->has_max_sge || a->max_wr != pb->max_wr - 1 || a->max_sge != pb->max_gs) {
+		pr_err("vfmig: RESTORE_SRQ_UHW_PACK ufile_handle=%u: image max_wr=%u max_sge=%u do not match the "
+		       "blob's ring max_wr=%u max_gs=%u\n",
+		       e->has_ufile_handle ? e->ufile_handle : 0, a->max_wr, a->max_sge, pb->max_wr, pb->max_gs);
+		return -EINVAL;
+	}
+
+	inbuf = malloc(e->plugin_blob.len);
+	if (!inbuf) {
+		pr_err("vfmig: RESTORE_SRQ_UHW_PACK out of memory (in_buf %zu bytes)\n", e->plugin_blob.len);
+		return -ENOMEM;
+	}
+	memcpy(inbuf, e->plugin_blob.data, e->plugin_blob.len);
+	uhw->in_buf = inbuf;
+	uhw->in_len = e->plugin_blob.len;
+
+	pr_debug("vfmig: RESTORE_SRQ_UHW_PACK ufile_handle=%u srqn=%u max_wr=%u max_gs=%u (uhw_in=%zu)\n",
+		 e->has_ufile_handle ? e->ufile_handle : 0, pb->srqn, pb->max_wr, pb->max_gs, uhw->in_len);
+	return 0;
+}
+
 /*
  * RDMA_RESTORE_UOBJ_CQ_NEEDS_PIE hook. mlx5's RESTORE_CQ pins the source
  * CQE-ring and doorbell pages (buf_addr / db_addr) via

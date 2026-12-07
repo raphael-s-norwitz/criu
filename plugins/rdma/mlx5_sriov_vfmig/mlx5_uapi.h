@@ -173,6 +173,22 @@ struct mlx5_ib_vfmig_qp_sq_psn_local {
 #define MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_STATE_LOCAL \
 	((1u << UVERBS_ID_NS_SHIFT_LOCAL) + 5)
 
+/*
+ * QUERY_SRQ method + attrs, the eighth method, right after QUERY_QP: for
+ * the basic user SRQ at HANDLE (an IDR ref, UVERBS_OBJECT_SRQ), the
+ * restore blob (struct mlx5_ib_restore_srq_req, byte-equal to the
+ * RESTORE_SRQ UHW) and the create user_handle. Both RESP_* are PTR_OUT
+ * and MANDATORY.
+ */
+#define MLX5_IB_METHOD_VFMIG_QUERY_SRQ_LOCAL \
+	((1u << UVERBS_ID_NS_SHIFT_LOCAL) + 7)
+#define MLX5_IB_ATTR_VFMIG_QUERY_SRQ_HANDLE_LOCAL \
+	(1u << UVERBS_ID_NS_SHIFT_LOCAL)
+#define MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_BLOB_LOCAL \
+	((1u << UVERBS_ID_NS_SHIFT_LOCAL) + 1)
+#define MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_USER_HANDLE_LOCAL \
+	((1u << UVERBS_ID_NS_SHIFT_LOCAL) + 2)
+
 struct mlx5_ib_vfmig_qp_sq_state_local {
 	uint32_t ssn;
 	uint16_t hw_sq_wqebb_counter;
@@ -275,6 +291,29 @@ struct mlx5_ib_restore_cq_req_local {
 	uint32_t reserved;
 	uint32_t reserved2;
 } __attribute__((aligned(8)));
+
+/*
+ * Local mirror of include/uapi/rdma/mlx5-abi.h's struct
+ * mlx5_ib_restore_srq_req (40 bytes), shared by QUERY_SRQ (RESP_BLOB) and
+ * UVERBS_METHOD_RESTORE_SRQ (UHW_IN). @buf_addr / @db_addr are the source
+ * VAs of the WQE buffer and doorbell, which the kernel pins; @srqn is the
+ * FW RMP number to adopt (24 bits); @max_wr is the ring size in WQEs (a
+ * power of two, one more than the usable max_wr), @max_gs the scatter
+ * entries per WQE and @wqe_shift log2 of the WQE size; @flags is
+ * MLX5_SRQ_FLAG_*. @reserved must be zero.
+ */
+struct mlx5_ib_restore_srq_req_local {
+	uint64_t buf_addr;
+	uint64_t db_addr;
+	uint32_t srqn;
+	uint32_t wqe_shift;
+	uint32_t max_wr;
+	uint32_t max_gs;
+	uint32_t flags;
+	uint32_t reserved;
+} __attribute__((aligned(8)));
+
+#define MLX5_SRQ_FLAG_SIGNATURE_LOCAL (1u << 0)
 
 /*
  * Local mirror of include/uapi/rdma/mlx5_user_ioctl_cmds.h's struct

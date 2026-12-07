@@ -510,6 +510,62 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_cq(const char *ibdev, uint32_t kernel_drive
 }
 
 /*
+ * RDMA_DUMP_UOBJ_SRQ hook: QUERY_SRQ the 40-byte mlx5_ib_restore_srq_req
+ * into @plugin_blob, byte-equal to what the restore UHW-pack hook
+ * re-emits. RESTORE_SRQ requires core's max_wr / max_sge to be the ring's
+ * max_wr - 1 / max_gs, so a mismatch with @srq_attrs fails the dump here.
+ */
+int rdma_mlx5_vfmig_plugin_dump_uobj_srq(const char *ibdev, uint32_t kernel_driver_id, int lfd,
+					 uint32_t ufile_handle, pid_t pid, const RdmaSrqAttrs *srq_attrs,
+					 ProtobufCBinaryData *plugin_blob)
+{
+	struct mlx5_ib_restore_srq_req_local blob = {};
+	struct mlx5_ib_restore_srq_req_local *out;
+	uint64_t user_handle = 0;
+	int rc;
+
+	(void)kernel_driver_id;
+	(void)pid;
+
+	if (lfd < 0) {
+		pr_err("vfmig: dump-srq: ibdev=%s handle=%u has no holder cdev fd; cannot QUERY_SRQ\n", ibdev,
+		       ufile_handle);
+		return -EBADF;
+	}
+
+	rc = vfmig_query_srq(lfd, ufile_handle, &blob, &user_handle);
+	if (rc) {
+		pr_err("vfmig: dump-srq: QUERY_SRQ(ibdev=%s handle=%u) failed: %d (%s)\n", ibdev, ufile_handle, rc,
+		       strerror(-rc));
+		return rc;
+	}
+
+	if (!srq_attrs->has_max_wr || !srq_attrs->has_max_sge || blob.max_wr != srq_attrs->max_wr + 1 ||
+	    blob.max_gs != srq_attrs->max_sge) {
+		pr_err("vfmig: dump-srq: ibdev=%s handle=%u: QUERY_SRQ ring max_wr=%u max_gs=%u does not match "
+		       "QUERY_SRQ verb max_wr=%u max_sge=%u (want max_wr + 1 and max_sge)\n",
+		       ibdev, ufile_handle, blob.max_wr, blob.max_gs, srq_attrs->max_wr, srq_attrs->max_sge);
+		return -EINVAL;
+	}
+	if (srq_attrs->has_user_handle && srq_attrs->user_handle != user_handle)
+		pr_warn("vfmig: dump-srq: handle=%u core user_handle=%#llx != QUERY_SRQ user_handle=%#llx\n",
+			ufile_handle, (unsigned long long)srq_attrs->user_handle, (unsigned long long)user_handle);
+
+	out = malloc(sizeof(*out));
+	if (!out) {
+		pr_err("vfmig: dump-srq: out of memory packing plugin_blob (handle=%u)\n", ufile_handle);
+		return -ENOMEM;
+	}
+	*out = blob;
+	plugin_blob->data = (uint8_t *)out;
+	plugin_blob->len = sizeof(*out);
+
+	pr_info("vfmig: dump-srq: ibdev=%s handle=%u srqn=%u max_wr=%u max_gs=%u wqe_shift=%u flags=%#x\n", ibdev,
+		ufile_handle, blob.srqn, blob.max_wr, blob.max_gs, blob.wqe_shift, blob.flags);
+	return 0;
+}
+
+/*
  * RDMA_DUMP_UOBJ_QP hook. Core's QP walker dispatches this per mlx5 QP
  * with a shared-IDR cdev fd and the QP's ufile handle; QUERY_QP reads the
  * restore payload the destination cannot re-derive. Core has already

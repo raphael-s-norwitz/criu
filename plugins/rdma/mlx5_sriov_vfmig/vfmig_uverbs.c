@@ -364,6 +364,51 @@ int vfmig_query_cq(int fd, uint32_t cq_handle, struct mlx5_ib_restore_cq_req_loc
 }
 
 /*
+ * QUERY_SRQ: for the basic user SRQ at @srq_handle on @fd's ufile, fill
+ * @blob_out (the verbatim RESTORE_SRQ UHW) and @user_handle_out. Returns
+ * 0, or -errno (-EOPNOTSUPP for a non-basic SRQ, -ENXIO for a
+ * kernel-mode one).
+ */
+int vfmig_query_srq(int fd, uint32_t srq_handle, struct mlx5_ib_restore_srq_req_local *blob_out,
+		    uint64_t *user_handle_out)
+{
+	struct {
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[3];
+	} cmd = {};
+	unsigned int n = 0;
+
+	cmd.hdr.object_id = MLX5_IB_OBJECT_VFMIG_LOCAL;
+	cmd.hdr.method_id = MLX5_IB_METHOD_VFMIG_QUERY_SRQ_LOCAL;
+	cmd.hdr.driver_id = RDMA_DRIVER_MLX5;
+
+	cmd.attrs[n].attr_id = MLX5_IB_ATTR_VFMIG_QUERY_SRQ_HANDLE_LOCAL;
+	cmd.attrs[n].len = 0;
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = srq_handle;
+	n++;
+
+	cmd.attrs[n].attr_id = MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_BLOB_LOCAL;
+	cmd.attrs[n].len = sizeof(*blob_out);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = (uintptr_t)blob_out;
+	n++;
+
+	cmd.attrs[n].attr_id = MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_USER_HANDLE_LOCAL;
+	cmd.attrs[n].len = sizeof(*user_handle_out);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = (uintptr_t)user_handle_out;
+	n++;
+
+	cmd.hdr.num_attrs = n;
+	cmd.hdr.length = sizeof(cmd.hdr) + n * sizeof(cmd.attrs[0]);
+
+	if (ioctl(fd, RDMA_VERBS_IOCTL, &cmd) < 0)
+		return -errno;
+	return 0;
+}
+
+/*
  * QUERY_QP wrapper: for the user QP resolved through UVERBS_OBJECT_QP on
  * @fd's ufile at @qp_handle, read the restore payload the destination
  * cannot re-derive. Fills @blob_out (the verbatim RESTORE_QP UHW: WQ-ring
