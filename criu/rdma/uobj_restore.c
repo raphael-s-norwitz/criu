@@ -37,7 +37,9 @@
  * maps. A QP binds its parent PD and both CQs (resolved through the map)
  * and likewise carries driver-private wire state the plugin reshapes
  * (RESTORE_UOBJ_QP_UHW_PACK); it too runs master-side so the SQ/RQ ring
- * slots exist before the VMA pass. The SRQ arm follows in its milestone.
+ * slots exist before the VMA pass. An SRQ binds its parent PD and is
+ * restored in the pie only (mlx5); a QP on one binds it as well, so such
+ * a QP is pie-deferred too.
  */
 
 #include <errno.h>
@@ -156,9 +158,9 @@
  * as the RESTORE_PD / RESTORE_CQ blocks above: the kernel matches by
  * integer, so a stable numeric copy is enough to drive a kernel that has
  * the support; a too-old kernel returns -EOPNOTSUPP for the unknown
- * method. The SRQ / CREATE_FLAGS attrs are intentionally omitted -- v0
- * restores plain RC/UD/UC QPs with no SRQ and no vendor create_flags
- * (rxe rejects them), so core never emits them.
+ * method. The SRQ / CREATE_FLAGS attrs are intentionally omitted: SRQs
+ * restore in the pie only, so a master-side QP has none, and no driver
+ * restores vendor create_flags (rxe rejects them).
  */
 #ifndef UVERBS_METHOD_RESTORE_QP
 #define UVERBS_METHOD_RESTORE_QP 3
@@ -517,9 +519,10 @@ static int uobj_restore_pd(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobj
 }
 
 /*
- * A CQ's or QP's event state from the image, with the fds criu holds for
- * the event files it names. Every RESTORE_CQ and RESTORE_QP passes
- * EVENT_FD, so no object falls back on whatever default the context has.
+ * A CQ's, QP's or SRQ's event state from the image, with the fds criu
+ * holds for the event files it names. Every RESTORE_CQ, RESTORE_QP and
+ * RESTORE_SRQ passes EVENT_FD, so no object falls back on whatever
+ * default the context has.
  */
 struct uobj_events {
 	int async_fd;
@@ -533,6 +536,7 @@ static int uobj_resolve_events(const RdmaUobjEntry *e, struct uobj_events *ev)
 {
 	const RdmaCqAttrs *cq = e->cq;
 	const RdmaQpAttrs *qp = e->qp;
+	const RdmaSrqAttrs *srq = e->srq;
 	uint32_t async_file_id, comp_channel_id = 0;
 	const char *what;
 
@@ -556,6 +560,13 @@ static int uobj_resolve_events(const RdmaUobjEntry *e, struct uobj_events *ev)
 			goto missing;
 		async_file_id = qp->async_file_id;
 		ev->async_events_reported = qp->async_events_reported;
+		break;
+	case R3_UOBJ_TYPE__R3UT_SRQ:
+		what = "SRQ";
+		if (!srq || !srq->has_async_file_id || !srq->has_async_events_reported)
+			goto missing;
+		async_file_id = srq->async_file_id;
+		ev->async_events_reported = srq->async_events_reported;
 		break;
 	default:
 		pr_err("uobj DAG: handle=%u: uobject type %d has no event state\n", e->ufile_handle, e->type);
@@ -1042,9 +1053,11 @@ struct uobj_qp_binds {
 	uint32_t pd_handle;
 	uint32_t send_cq_handle;
 	uint32_t recv_cq_handle;
+	uint32_t srq_handle;
+	bool has_srq;
 };
 
-/* Resolve QP entry @e's parent PD and CQ xrefs through @m. */
+/* Resolve QP entry @e's parent PD, CQ and SRQ xrefs through @m. */
 static int uobj_resolve_qp_xrefs(const RdmaUobjEntry *e, const struct uobj_handle_map *m, struct uobj_qp_binds *b)
 {
 	uint32_t pd_handle = 0, send_cq_handle = 0, recv_cq_handle = 0;
@@ -1091,6 +1104,19 @@ static int uobj_resolve_qp_xrefs(const RdmaUobjEntry *e, const struct uobj_handl
 			else
 				have_rcq = true;
 			break;
+		case R3_XREF_ROLE__R3XR_SRQ:
+			if (xr->target_type != R3_UOBJ_TYPE__R3UT_SRQ) {
+				pr_err("uobj DAG: QP handle=%u SRQ xref has non-SRQ target_type %u\n", e->ufile_handle,
+				       xr->target_type);
+				return -1;
+			}
+			if (!handle_map_lookup(m, R3_UOBJ_TYPE__R3UT_SRQ, xr->target_restrack_id, &b->srq_handle)) {
+				pr_err("uobj DAG: QP handle=%u SRQ (restrack_id=%u) not restored / unresolvable\n",
+				       e->ufile_handle, xr->target_restrack_id);
+				return -1;
+			}
+			b->has_srq = true;
+			break;
 		default:
 			break;
 		}
@@ -1128,6 +1154,12 @@ static int uobj_restore_qp(int cmd_fd, uint32_t kernel_driver_id, const RdmaUobj
 	}
 	if (uobj_resolve_qp_xrefs(e, m, &b))
 		return -1;
+	/* SRQs restore in the pie only, so a QP on one cannot restore here. */
+	if (b.has_srq) {
+		pr_err("uobj DAG: QP handle=%u receives on an SRQ; this driver restores QPs before the SRQs exist\n",
+		       e->ufile_handle);
+		return -1;
+	}
 
 	rc = rdma_send_restore_qp(cmd_fd, e->hw_driver_id, kernel_driver_id, e, b.pd_handle, b.send_cq_handle,
 				  b.recv_cq_handle);
@@ -1163,6 +1195,8 @@ struct rdma_pending_qp {
 	uint32_t pd_handle;
 	uint32_t send_cq_handle;
 	uint32_t recv_cq_handle;
+	uint32_t srq_handle;
+	bool has_srq;
 	uint64_t qp_type;
 	uint64_t qp_state;
 	uint64_t user_handle;
@@ -1184,14 +1218,15 @@ static LIST_HEAD(rdma_pending_qps);
 
 /*
  * Pie-deferred QP prepare (mlx5): the QP twin of uobj_prepare_cq. Unlike
- * a CQ, a QP is not a root -- it binds its parent PD and both CQs -- so
- * this resolves those three xrefs to their destination handles through
- * the per-ufile map the PD (pass 1) and CQ (pass 2) passes populated,
- * exactly as the master-side uobj_restore_qp does. It then validates the
- * captured qp_type / qp_state / cap, packs the driver-private UHW_IN
- * master-side while the owning plugin is still loaded (mlx5 reshapes a
- * struct mlx5_ib_restore_qp_req from its per-QP plugin_blob), dups the
- * ucontext cdev to a high fd for the pie, and queues the record;
+ * a CQ, a QP is not a root -- it binds its parent PD, both CQs and maybe
+ * an SRQ -- so this resolves those xrefs to their destination handles
+ * through the per-ufile map the PD (pass 1) and CQ/SRQ (pass 2) passes
+ * populated, exactly as the master-side uobj_restore_qp does. It then
+ * validates the captured qp_type / qp_state / cap, packs the
+ * driver-private UHW_IN master-side while the owning plugin is still
+ * loaded (mlx5 reshapes a struct mlx5_ib_restore_qp_req from its per-QP
+ * plugin_blob), dups the ucontext cdev to a high fd for the pie, and
+ * queues the record;
  * rdma_prepare_rdma_qps() later drains it into the restorer args. A QP is
  * a leaf (no incoming xrefs), so unlike uobj_prepare_cq it records
  * nothing in the map.
@@ -1294,6 +1329,8 @@ static int uobj_prepare_qp(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	p->pd_handle = b.pd_handle;
 	p->send_cq_handle = b.send_cq_handle;
 	p->recv_cq_handle = b.recv_cq_handle;
+	p->srq_handle = b.srq_handle;
+	p->has_srq = b.has_srq;
 	p->qp_type = attrs->qp_type;
 	p->qp_state = attrs->state;
 	p->user_handle = attrs->has_user_handle ? attrs->user_handle : 0;
@@ -1312,9 +1349,9 @@ static int uobj_prepare_qp(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 	INIT_LIST_HEAD(&p->link);
 	list_add_tail(&p->link, &rdma_pending_qps);
 
-	pr_info("uobj DAG: QP handle=%u queued for pie: pd=%u scq=%u rcq=%u type=%u state=%u uhw_in=%u\n",
-		e->ufile_handle, b.pd_handle, b.send_cq_handle, b.recv_cq_handle, (unsigned)p->qp_type,
-		(unsigned)p->qp_state, uhw_in_len);
+	pr_info("uobj DAG: QP handle=%u queued for pie: pd=%u scq=%u rcq=%u%s type=%u state=%u uhw_in=%u\n",
+		e->ufile_handle, b.pd_handle, b.send_cq_handle, b.recv_cq_handle, b.has_srq ? " on an SRQ" : "",
+		(unsigned)p->qp_type, (unsigned)p->qp_state, uhw_in_len);
 
 	return 0;
 }
@@ -1468,6 +1505,140 @@ static int uobj_prepare_cq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver
 		e->ufile_handle, cqe, comp_vector, flags, uhw_in_len, ev.comp_fd >= 0 ? " on a completion channel" : "");
 
 	return handle_map_add(m, R3_UOBJ_TYPE__R3UT_CQ, e->restrack_id, e->ufile_handle);
+}
+
+/*
+ * SRQs, all issued in the pie: mlx5's RESTORE_SRQ pins the source queue
+ * and doorbell pages, so it must run after the VMAs are laid out, and
+ * before the QPs that receive on the SRQ.
+ */
+struct rdma_pending_srq {
+	uint32_t ufile_id;
+	uint32_t kernel_driver_id;
+	uint32_t target_handle;
+	uint32_t pd_handle;
+	uint32_t srq_type;
+	uint32_t max_wr;
+	uint32_t max_sge;
+	uint32_t limit;
+	uint64_t user_handle;
+	int cmd_fd_dup;
+	struct uobj_events ev; /* fds are dups for the pie */
+	uint32_t uhw_in_len;
+	uint8_t uhw_in_buf[RST_RDMA_SRQ_UHW_IN_MAX];
+	struct list_head link;
+};
+
+static LIST_HEAD(rdma_pending_srqs);
+
+/*
+ * Resolve SRQ entry @e's parent PD, pack its UHW_IN while the owning
+ * plugin is loaded, dup its fds for the pie and queue it. Records
+ * (SRQ, restrack_id) -> handle for the QP pass.
+ */
+static int uobj_prepare_srq(int cmd_fd, uint32_t ufile_id, uint32_t kernel_driver_id, const RdmaUobjEntry *e,
+			    struct uobj_handle_map *m)
+{
+	const RdmaSrqAttrs *attrs = e->srq;
+	struct rdma_uhw_spec uhw = {};
+	struct rdma_pending_srq *p;
+	struct uobj_events ev;
+	uint32_t pd_handle = 0;
+	bool have_pd = false;
+	int dup_fd, rc;
+
+	if (!e->has_ufile_handle || !e->has_restrack_id) {
+		pr_err("uobj DAG: SRQ entry has no %s; cannot restore\n",
+		       e->has_ufile_handle ? "restrack_id" : "ufile_handle");
+		return -1;
+	}
+	if (!attrs || !attrs->has_srq_type || !attrs->has_max_wr || !attrs->has_max_sge || !attrs->has_limit ||
+	    !attrs->has_user_handle) {
+		pr_err("uobj DAG: SRQ handle=%u lacks RESTORE_SRQ fields in the image\n", e->ufile_handle);
+		return -1;
+	}
+
+	for (size_t k = 0; k < e->n_xref; k++) {
+		const RdmaUobjXref *xr = e->xref[k];
+
+		if (xr->role != R3_XREF_ROLE__R3XR_PARENT_PD)
+			continue;
+		if (xr->target_type != R3_UOBJ_TYPE__R3UT_PD ||
+		    !handle_map_lookup(m, R3_UOBJ_TYPE__R3UT_PD, xr->target_restrack_id, &pd_handle)) {
+			pr_err("uobj DAG: SRQ handle=%u parent PD (restrack_id=%u) not restored / unresolvable\n",
+			       e->ufile_handle, xr->target_restrack_id);
+			return -1;
+		}
+		have_pd = true;
+	}
+	if (!have_pd) {
+		pr_err("uobj DAG: SRQ handle=%u has no parent PD xref\n", e->ufile_handle);
+		return -1;
+	}
+	if (uobj_resolve_events(e, &ev))
+		return -1;
+
+	rc = rdma_dispatch_restore_srq_uhw_pack(e->hw_driver_id, e, &uhw);
+	if (rc) {
+		pr_err("uobj DAG: SRQ handle=%u UHW pack failed: %d (%s)\n", e->ufile_handle, rc,
+		       strerror(rc < 0 ? -rc : rc));
+		goto err_uhw;
+	}
+	if (uhw.out_len) {
+		pr_err("uobj DAG: SRQ handle=%u plugin requested UHW_OUT (%zu bytes); the pie RESTORE_SRQ path "
+		       "carries UHW_IN only\n",
+		       e->ufile_handle, uhw.out_len);
+		goto err_uhw;
+	}
+	if (uhw.in_len > RST_RDMA_SRQ_UHW_IN_MAX) {
+		pr_err("uobj DAG: SRQ handle=%u UHW_IN too large (%zu > %d)\n", e->ufile_handle, uhw.in_len,
+		       RST_RDMA_SRQ_UHW_IN_MAX);
+		goto err_uhw;
+	}
+
+	dup_fd = fcntl(cmd_fd, F_DUPFD_CLOEXEC, RDMA_PIE_CMD_FD_MIN);
+	if (dup_fd < 0) {
+		pr_perror("uobj DAG: SRQ handle=%u: dup of the cdev fd for the pie failed", e->ufile_handle);
+		goto err_uhw;
+	}
+	if (uobj_dup_events_for_pie(&ev, e->ufile_handle)) {
+		close(dup_fd);
+		goto err_uhw;
+	}
+
+	p = xzalloc(sizeof(*p));
+	if (!p) {
+		close(dup_fd);
+		close(ev.async_fd);
+		goto err_uhw;
+	}
+	p->ufile_id = ufile_id;
+	p->kernel_driver_id = kernel_driver_id;
+	p->target_handle = e->ufile_handle;
+	p->pd_handle = pd_handle;
+	p->srq_type = attrs->srq_type;
+	p->max_wr = attrs->max_wr;
+	p->max_sge = attrs->max_sge;
+	p->limit = attrs->limit;
+	p->user_handle = attrs->user_handle;
+	p->cmd_fd_dup = dup_fd;
+	p->ev = ev;
+	p->uhw_in_len = uhw.in_len;
+	if (uhw.in_len)
+		memcpy(p->uhw_in_buf, uhw.in_buf, uhw.in_len);
+	free(uhw.in_buf);
+	INIT_LIST_HEAD(&p->link);
+	list_add_tail(&p->link, &rdma_pending_srqs);
+
+	pr_info("uobj DAG: SRQ handle=%u queued for pie: pd=%u max_wr=%u max_sge=%u limit=%u uhw_in=%u\n",
+		e->ufile_handle, pd_handle, p->max_wr, p->max_sge, p->limit, p->uhw_in_len);
+
+	return handle_map_add(m, R3_UOBJ_TYPE__R3UT_SRQ, e->restrack_id, e->ufile_handle);
+
+err_uhw:
+	free(uhw.in_buf);
+	free(uhw.out_buf);
+	return -1;
 }
 
 /*
@@ -1702,9 +1873,9 @@ int rdma_restore_uobj_dag_for_ufile(int cmd_fd, uint32_t ufile_id, uint32_t kern
 
 	/*
 	 * Dependency order: PDs first (xref targets, no incoming edges),
-	 * then CQs (also roots, but QP xref targets), then the uobjects
-	 * that reference them -- MRs (-> parent PD) and QPs (-> parent PD
-	 * + send/recv CQ). A type-ranked three-pass walk (PD; CQ; MR+QP)
+	 * then CQs (also roots, but QP xref targets), MRs and SRQs (-> parent
+	 * PD; SRQs are QP xref targets), then QPs (-> parent PD + send/recv
+	 * CQ + maybe SRQ). A type-ranked three-pass walk (PD; CQ+MR+SRQ; QP)
 	 * is a sufficient topo-sort for these edge kinds; a general Kahn
 	 * walk lands if/when intra-class edges do.
 	 */
@@ -1747,12 +1918,15 @@ int rdma_restore_uobj_dag_for_ufile(int cmd_fd, uint32_t ufile_id, uint32_t kern
 		case R3_UOBJ_TYPE__R3UT_MR:
 			ret = uobj_prepare_mr(cmd_fd, ufile_id, kernel_driver_id, c->e, &map);
 			break;
+		case R3_UOBJ_TYPE__R3UT_SRQ:
+			ret = uobj_prepare_srq(cmd_fd, ufile_id, kernel_driver_id, c->e, &map);
+			break;
 		case R3_UOBJ_TYPE__R3UT_QP:
 			/*
 			 * Deferred to the third pass: a QP binds its parent
-			 * PD and both CQs, so every PD and CQ handle must be
-			 * in the map first (a QP entry can precede its CQs in
-			 * the image order).
+			 * PD, both CQs and maybe an SRQ, so all their handles
+			 * must be in the map first (a QP entry can precede
+			 * them in the image order).
 			 */
 			break;
 		default:
@@ -1846,6 +2020,47 @@ int rdma_prepare_rdma_cqs(struct task_restore_args *ta)
 	return 0;
 }
 
+int rdma_prepare_rdma_srqs(struct task_restore_args *ta)
+{
+	struct rdma_pending_srq *p, *n;
+
+	ta->rdma_srqs = (struct rst_rdma_srq *)rst_mem_align_cpos(RM_PRIVATE);
+	ta->rdma_srqs_n = 0;
+
+	list_for_each_entry_safe(p, n, &rdma_pending_srqs, link) {
+		struct rst_rdma_srq *r = rst_mem_alloc(sizeof(*r), RM_PRIVATE);
+
+		if (!r) {
+			pr_err("uobj DAG: rst_mem_alloc(RM_PRIVATE) for SRQ handle=%u failed\n", p->target_handle);
+			close(p->cmd_fd_dup);
+			return -1;
+		}
+		r->cmd_fd = p->cmd_fd_dup;
+		r->async_fd = p->ev.async_fd;
+		r->async_events_reported = p->ev.async_events_reported;
+		r->ufile_id = p->ufile_id;
+		r->kernel_driver_id = p->kernel_driver_id;
+		r->target_handle = p->target_handle;
+		r->pd_handle = p->pd_handle;
+		r->srq_type = p->srq_type;
+		r->max_wr = p->max_wr;
+		r->max_sge = p->max_sge;
+		r->limit = p->limit;
+		r->user_handle = p->user_handle;
+		r->uhw_in_len = p->uhw_in_len;
+		if (p->uhw_in_len)
+			memcpy(r->uhw_in_buf, p->uhw_in_buf, p->uhw_in_len);
+		ta->rdma_srqs_n++;
+
+		list_del(&p->link);
+		xfree(p);
+	}
+
+	if (ta->rdma_srqs_n)
+		pr_info("uobj DAG: staged %u SRQ(s) for pie RESTORE_SRQ\n", ta->rdma_srqs_n);
+	return 0;
+}
+
 int rdma_prepare_rdma_qps(struct task_restore_args *ta)
 {
 	struct rdma_pending_qp *p, *n;
@@ -1876,6 +2091,8 @@ int rdma_prepare_rdma_qps(struct task_restore_args *ta)
 		r->pd_handle = p->pd_handle;
 		r->send_cq_handle = p->send_cq_handle;
 		r->recv_cq_handle = p->recv_cq_handle;
+		r->srq_handle = p->srq_handle;
+		r->has_srq = p->has_srq;
 		r->qp_type = p->qp_type;
 		r->qp_state = p->qp_state;
 		r->user_handle = p->user_handle;

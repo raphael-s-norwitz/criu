@@ -1037,6 +1037,7 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 #define UVERBS_ATTR_RESTORE_QP_PD_HANDLE     1
 #define UVERBS_ATTR_RESTORE_QP_SEND_CQ_HANDLE 2
 #define UVERBS_ATTR_RESTORE_QP_RECV_CQ_HANDLE 3
+#define UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE    4
 #define UVERBS_ATTR_RESTORE_QP_TYPE	     5
 #define UVERBS_ATTR_RESTORE_QP_STATE	     6
 #define UVERBS_ATTR_RESTORE_QP_USER_HANDLE   7
@@ -1044,6 +1045,23 @@ static unsigned long restore_mapping(VmaEntry *vma_entry)
 #define UVERBS_ATTR_RESTORE_QP_EVENT_FD	     10
 #define UVERBS_ATTR_RESTORE_QP_RESP_QPN	     11
 #define UVERBS_ATTR_RESTORE_QP_ASYNC_EVENTS_REPORTED 12
+#endif
+
+#ifndef UVERBS_METHOD_RESTORE_SRQ
+#define UVERBS_METHOD_RESTORE_SRQ 8
+#endif
+#ifndef UVERBS_ATTR_RESTORE_SRQ_HANDLE
+#define UVERBS_ATTR_RESTORE_SRQ_HANDLE		      0
+#define UVERBS_ATTR_RESTORE_SRQ_PD_HANDLE	      1
+#define UVERBS_ATTR_RESTORE_SRQ_TYPE		      2
+#define UVERBS_ATTR_RESTORE_SRQ_MAX_WR		      3
+#define UVERBS_ATTR_RESTORE_SRQ_MAX_SGE		      4
+#define UVERBS_ATTR_RESTORE_SRQ_LIMIT		      5
+#define UVERBS_ATTR_RESTORE_SRQ_USER_HANDLE	      6
+#define UVERBS_ATTR_RESTORE_SRQ_EVENT_FD	      7
+#define UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_WR	      8
+#define UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_SGE	      9
+#define UVERBS_ATTR_RESTORE_SRQ_ASYNC_EVENTS_REPORTED 10
 #endif
 
 #ifndef UVERBS_METHOD_RESTORE_EVENTS
@@ -1401,7 +1419,7 @@ static int restore_rdma_qp(struct rst_rdma_qp *r)
 {
 	struct {
 		struct ib_uverbs_ioctl_hdr hdr;
-		struct ib_uverbs_attr attrs[13];
+		struct ib_uverbs_attr attrs[14];
 	} cmd = {};
 	struct rst_qp_cap_local cap = {};
 	uint32_t resp_qpn = 0;
@@ -1436,6 +1454,14 @@ static int restore_rdma_qp(struct rst_rdma_qp *r)
 	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
 	cmd.attrs[n].data = r->recv_cq_handle;
 	n++;
+
+	if (r->has_srq) {
+		cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE;
+		cmd.attrs[n].len = 0;
+		cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+		cmd.attrs[n].data = r->srq_handle;
+		n++;
+	}
 
 	/* Enum consts ride inline as u64 (kernel uverbs_get_const). */
 	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_QP_TYPE;
@@ -1521,6 +1547,125 @@ static int restore_rdma_qp(struct rst_rdma_qp *r)
 
 	pr_info("RDMA: ufile_id=%x RESTORE_QP(target_handle=%u, qpn=%u, driver_id=%u) ok\n", r->ufile_id,
 		r->target_handle, resp_qpn, r->kernel_driver_id);
+	return 0;
+}
+
+/*
+ * Issue UVERBS_METHOD_RESTORE_SRQ for one SRQ queued by
+ * rdma_prepare_rdma_srqs(), after the VMAs are laid out (mlx5 pins the
+ * source WQE buffer and doorbell) and before the QPs that receive on it.
+ */
+static int restore_rdma_srq(struct rst_rdma_srq *r)
+{
+	struct {
+		struct ib_uverbs_ioctl_hdr hdr;
+		struct ib_uverbs_attr attrs[12];
+	} cmd = {};
+	uint32_t max_wr = r->max_wr, max_sge = r->max_sge, limit = r->limit;
+	uint32_t async_reported = r->async_events_reported;
+	uint32_t resp_max_wr = 0, resp_max_sge = 0;
+	uint64_t user_handle = r->user_handle;
+	unsigned int n = 0;
+	int ret;
+
+	cmd.hdr.object_id = UVERBS_OBJECT_RESTORE;
+	cmd.hdr.method_id = UVERBS_METHOD_RESTORE_SRQ;
+	cmd.hdr.driver_id = r->kernel_driver_id;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_HANDLE;
+	cmd.attrs[n].len = sizeof(uint32_t);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->target_handle;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_PD_HANDLE;
+	cmd.attrs[n].len = 0;
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->pd_handle;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_TYPE;
+	cmd.attrs[n].len = sizeof(uint64_t);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->srq_type;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_MAX_WR;
+	cmd.attrs[n].len = sizeof(max_wr);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = max_wr;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_MAX_SGE;
+	cmd.attrs[n].len = sizeof(max_sge);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = max_sge;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_LIMIT;
+	cmd.attrs[n].len = sizeof(limit);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = limit;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_USER_HANDLE;
+	cmd.attrs[n].len = sizeof(user_handle);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = user_handle;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_EVENT_FD;
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = r->async_fd;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_WR;
+	cmd.attrs[n].len = sizeof(resp_max_wr);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = (uintptr_t)&resp_max_wr;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_SGE;
+	cmd.attrs[n].len = sizeof(resp_max_sge);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = (uintptr_t)&resp_max_sge;
+	n++;
+
+	cmd.attrs[n].attr_id = UVERBS_ATTR_RESTORE_SRQ_ASYNC_EVENTS_REPORTED;
+	cmd.attrs[n].len = sizeof(async_reported);
+	cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+	cmd.attrs[n].data = async_reported;
+	n++;
+
+	if (r->uhw_in_len) {
+		cmd.attrs[n].attr_id = UVERBS_ATTR_UHW_IN;
+		cmd.attrs[n].len = (uint16_t)r->uhw_in_len;
+		cmd.attrs[n].flags = UVERBS_ATTR_F_MANDATORY;
+		cmd.attrs[n].data = (uintptr_t)r->uhw_in_buf;
+		n++;
+	}
+
+	cmd.hdr.num_attrs = n;
+	cmd.hdr.length = sizeof(cmd.hdr) + n * sizeof(cmd.attrs[0]);
+
+	ret = sys_ioctl(r->cmd_fd, RDMA_VERBS_IOCTL, (unsigned long)&cmd);
+	sys_close(r->cmd_fd);
+	sys_close(r->async_fd);
+	if (ret < 0) {
+		pr_err("RDMA: ufile_id=%x RESTORE_SRQ(target_handle=%u, pd=%u, max_wr=%u, max_sge=%u, driver_id=%u) "
+		       "failed: %d\n",
+		       r->ufile_id, r->target_handle, r->pd_handle, r->max_wr, r->max_sge, r->kernel_driver_id, ret);
+		return -1;
+	}
+	if (resp_max_wr != r->max_wr || resp_max_sge != r->max_sge) {
+		pr_err("RDMA: ufile_id=%x RESTORE_SRQ(target_handle=%u) came back with max_wr=%u max_sge=%u, "
+		       "not the source's %u and %u\n",
+		       r->ufile_id, r->target_handle, resp_max_wr, resp_max_sge, r->max_wr, r->max_sge);
+		return -1;
+	}
+
+	pr_info("RDMA: ufile_id=%x RESTORE_SRQ(target_handle=%u, driver_id=%u) ok\n", r->ufile_id, r->target_handle,
+		r->kernel_driver_id);
 	return 0;
 }
 
@@ -3050,17 +3195,24 @@ __visible long __export_restore_task(struct task_restore_args *args)
 	 * here so any -EFAULT surfaces against a fully-laid-out mm.
 	 */
 	/*
-	 * CQs, then QPs, then MRs: all pie-deferred for the same "user pages
-	 * must be laid out first" reason. A CQ is a QP xref target, so it
-	 * precedes the QP that binds it; the QP's RESTORE_QP resolves its
-	 * send/recv CQ IDR handles, which the CQ loop must have installed in
-	 * the shared ufile first. MRs only depend on their PD (restored
-	 * master-side), so their order vs QPs is immaterial.
+	 * CQs, then SRQs, then QPs, then MRs: all pie-deferred for the same
+	 * "user pages must be laid out first" reason. CQs and SRQs are QP
+	 * xref targets, so they precede the QP that binds them; the QP's
+	 * RESTORE_QP resolves their IDR handles, which the CQ and SRQ loops
+	 * must have installed in the shared ufile first. MRs only depend on
+	 * their PD (restored master-side), so their order vs QPs is
+	 * immaterial.
 	 */
 	if (args->rdma_cqs_n)
 		pr_info("RDMA: pie restorer: dispatching %u CQ(s)\n", args->rdma_cqs_n);
 	for (i = 0; i < args->rdma_cqs_n; i++)
 		if (restore_rdma_cq(&args->rdma_cqs[i]) < 0)
+			goto core_restore_end;
+
+	if (args->rdma_srqs_n)
+		pr_info("RDMA: pie restorer: dispatching %u SRQ(s)\n", args->rdma_srqs_n);
+	for (i = 0; i < args->rdma_srqs_n; i++)
+		if (restore_rdma_srq(&args->rdma_srqs[i]) < 0)
 			goto core_restore_end;
 
 	if (args->rdma_qps_n)

@@ -1101,3 +1101,56 @@ int rdma_dispatch_dump_uobj_srq(uint32_t criu_driver, const char *ibdev, uint32_
 		 winner_name, criu_driver, ibdev ?: "?", ufile_handle);
 	return fn(ibdev, kernel_driver_id, lfd, ufile_handle, pid, srq_attrs, plugin_blob);
 }
+
+/*
+ * Restore-side per-SRQ UHW-pack dispatch, keyed like the CQ and QP ones.
+ * A matched plugin without the hook yields an empty @uhw.
+ */
+int rdma_dispatch_restore_srq_uhw_pack(uint32_t criu_driver, const RdmaUobjEntry *e, struct rdma_uhw_spec *uhw)
+{
+	plugin_desc_t *this;
+	plugin_desc_t *winner = NULL;
+	const char *winner_name = NULL;
+	CR_PLUGIN_HOOK__RDMA_RESTORE_UOBJ_SRQ_UHW_PACK_t *fn;
+
+	list_for_each_entry(this, &cr_plugin_ctl.head, list) {
+		const int *p;
+
+		if (!this->d || !this->dlhandle)
+			continue;
+		p = (const int *)dlsym(this->dlhandle, CR_PLUGIN_RDMA_PROVIDED_DRIVER_SYM);
+		if (!p)
+			continue;
+		if ((uint32_t)*p != criu_driver)
+			continue;
+
+		if (winner) {
+			pr_err("SRQ restore (ufile_handle=%u): multiple plugins declare cr_rdma_provided_driver=%u "
+			       "('%s' and '%s'); operator's plugin set is inconsistent.\n",
+			       e && e->has_ufile_handle ? e->ufile_handle : 0, criu_driver, winner_name, this->d->name);
+			return -EEXIST;
+		}
+		winner = this;
+		winner_name = this->d->name;
+	}
+
+	if (!winner) {
+		pr_err("SRQ restore (ufile_handle=%u): no loaded RDMA plugin exports cr_rdma_provided_driver=%u; "
+		       "cannot reshape per-SRQ UHW.\n",
+		       e && e->has_ufile_handle ? e->ufile_handle : 0, criu_driver);
+		return -ENOENT;
+	}
+
+	fn = winner->d->hooks[CR_PLUGIN_HOOK__RDMA_RESTORE_UOBJ_SRQ_UHW_PACK];
+	if (!fn) {
+		pr_debug("SRQ restore: plugin '%s' exposes no RESTORE_UOBJ_SRQ_UHW_PACK; issuing UHW-less "
+			 "RESTORE_SRQ (criu_driver=%u)\n",
+			 winner_name, criu_driver);
+		return 0;
+	}
+
+	pr_debug("SRQ restore: dispatching RESTORE_UOBJ_SRQ_UHW_PACK to plugin '%s' (criu_driver=%u "
+		 "ufile_handle=%u)\n",
+		 winner_name, criu_driver, e && e->has_ufile_handle ? e->ufile_handle : 0);
+	return fn(e, uhw);
+}

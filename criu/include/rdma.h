@@ -399,6 +399,14 @@ int rdma_dispatch_dump_uobj_srq(uint32_t criu_driver, const char *ibdev, uint32_
 				ProtobufCBinaryData *plugin_blob);
 
 /*
+ * Restore-side per-SRQ UHW-pack dispatch, CR_PLUGIN_HOOK__RDMA_RESTORE_
+ * UOBJ_SRQ_UHW_PACK: the plugin reshapes the entry's plugin_blob into
+ * @uhw. A matched plugin without the hook yields an empty @uhw. Returns
+ * 0 on success, negative errno on no/ambiguous match or hook failure.
+ */
+int rdma_dispatch_restore_srq_uhw_pack(uint32_t criu_driver, const RdmaUobjEntry *e, struct rdma_uhw_spec *uhw);
+
+/*
  * Restore-side per-CQ timing selector (criu/rdma/plugin_api.c):
  *
  *   rdma_dispatch_restore_cq_needs_pie()
@@ -455,6 +463,14 @@ int rdma_prepare_rdma_cqs(struct task_restore_args *ta);
  * on success (including the no-QP fast path), -1 on a dup / alloc error.
  */
 int rdma_prepare_rdma_qps(struct task_restore_args *ta);
+
+/*
+ * R3 restore-side pie handoff for SRQs (criu/rdma/uobj_restore.c): bursts
+ * the SRQs queued by uobj_prepare_srq() into ta->rdma_srqs[]. Called
+ * between rdma_prepare_rdma_cqs() and rdma_prepare_rdma_qps(). Returns 0,
+ * or -1 on an alloc error.
+ */
+int rdma_prepare_rdma_srqs(struct task_restore_args *ta);
 
 /*
  * Queue the async events @queued (@n of them, oldest first) that the

@@ -534,6 +534,18 @@ enum {
 	 */
 	CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ = 32,
 
+	/*
+	 * RDMA per-SRQ restore-side UHW shaping, the SRQ twin of
+	 * RDMA_RESTORE_UOBJ_CQ_UHW_PACK for UVERBS_METHOD_RESTORE_SRQ. Core
+	 * issues RESTORE_SRQ from the pie restorer, after the VMAs are laid
+	 * out, so this runs master-side at prepare time and core carries
+	 * the UHW_IN bytes into the pie. UHW_OUT is not supported there.
+	 *
+	 * Return: 0 on success, negative errno on failure (aborts the
+	 * restore of this ufile).
+	 */
+	CR_PLUGIN_HOOK__RDMA_RESTORE_UOBJ_SRQ_UHW_PACK = 33,
+
 	CR_PLUGIN_HOOK__MAX
 };
 
@@ -629,6 +641,8 @@ DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_SAVE_IBDEV, const char *ibdev);
 DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ, const char *ibdev, uint32_t kernel_driver_id, int lfd,
 			 uint32_t ufile_handle, pid_t pid, const RdmaSrqAttrs *srq_attrs,
 			 ProtobufCBinaryData *plugin_blob);
+DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_RESTORE_UOBJ_SRQ_UHW_PACK, const RdmaUobjEntry *e,
+			 struct rdma_uhw_spec *uhw);
 
 /*
  * RDMA sharing policy.

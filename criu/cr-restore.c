@@ -687,6 +687,10 @@ static int restore_one_alive_task(int pid, CoreEntry *core)
 	if (rdma_prepare_rdma_cqs(ta))
 		return -1;
 
+	/* SRQs before QPs too: a QP on an SRQ binds the SRQ's handle. */
+	if (rdma_prepare_rdma_srqs(ta))
+		return -1;
+
 	if (rdma_prepare_rdma_qps(ta))
 		return -1;
 
@@ -3458,6 +3462,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 	RST_MEM_FIXUP_PPTR(task_args->vmas);
 	RST_MEM_FIXUP_PPTR(task_args->rings);
 	RST_MEM_FIXUP_PPTR(task_args->rdma_cqs);
+	RST_MEM_FIXUP_PPTR(task_args->rdma_srqs);
 	RST_MEM_FIXUP_PPTR(task_args->rdma_qps);
 	RST_MEM_FIXUP_PPTR(task_args->rdma_mrs);
 	RST_MEM_FIXUP_PPTR(task_args->rdma_event_files);
