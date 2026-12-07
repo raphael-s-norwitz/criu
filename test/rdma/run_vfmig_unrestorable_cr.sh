@@ -10,7 +10,7 @@
 #   - leave the holder running with its context functional.
 #
 # Kinds (uverbs_ctx_holder HOLDER_UNRESTORABLE):
-#   srq  SRQ
+#   xrc  XRC domain
 #   wq   WQ
 #   rwq  RWQ indirection table (over one WQ, which is refused too)
 # A kind the device cannot create is reported and skipped.
@@ -21,7 +21,7 @@
 # Usage:
 #   sudo PF=0000:08:00.0 VFMIG_TOOL=/path/to/mlx5_vfmig \
 #       test/rdma/run_vfmig_unrestorable_cr.sh
-#   sudo KINDS="srq wq" VF=1 PF=... VFMIG_TOOL=... \
+#   sudo KINDS="xrc wq" VF=1 PF=... VFMIG_TOOL=... \
 #       test/rdma/run_vfmig_unrestorable_cr.sh
 #
 # Exits 0 on PASS (or a clean skip), non-zero on FAIL.
@@ -47,7 +47,7 @@ PF="${PF:-0000:08:00.0}"
 VFMIG_TOOL="${VFMIG_TOOL:-mlx5_vfmig}"
 DEV_DIR="/dev/mlx5_vfmig"
 VF="${VF:-0}"
-KINDS="${KINDS:-srq wq rwq}"
+KINDS="${KINDS:-xrc wq rwq}"
 # auto (default) | 1 (require hardware, fail on skip)
 WANT_HW="${VFMIG_CR_HW:-auto}"
 NUMVFS=$((VF + 1))
@@ -178,10 +178,10 @@ stop_holder() {
 
 kind_name() {
 	case "$1" in
-	srq) echo "SRQ" ;;
+	xrc) echo "XRC domain" ;;
 	wq)  echo "WQ" ;;
 	rwq) echo "RWQ indirection table" ;;
-	*)   die "unknown kind '$1' in KINDS (want srq, wq or rwq)" ;;
+	*)   die "unknown kind '$1' in KINDS (want xrc, wq or rwq)" ;;
 	esac
 }
 

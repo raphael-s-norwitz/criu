@@ -39,8 +39,8 @@
  * contexts whose ctxns collide (ctxn is per-ibdev); listing the primary
  * device gives two contexts on one device.
  *
- * If HOLDER_UNRESTORABLE=srq|wq|rwq is set, also create one object
- * restore cannot reproduce (an SRQ, a WQ, or an RWQ indirection table
+ * If HOLDER_UNRESTORABLE=xrc|wq|rwq is set, also create one object
+ * restore cannot reproduce (an XRC domain, a WQ, or an RWQ indirection table
  * over one WQ), on its own PD and CQ where it
  * needs them. The dump must refuse the context. If the device cannot
  * create the object, the status file gets "UNSUPPORTED: ..." and the
@@ -79,6 +79,7 @@
 #define _GNU_SOURCE
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -467,7 +468,7 @@ static void write_status(const char *line)
 static struct {
 	struct ibv_pd *pd;
 	struct ibv_cq *cq;
-	struct ibv_srq *srq;
+	struct ibv_xrcd *xrcd;
 	struct ibv_wq *wq;
 	struct ibv_rwq_ind_table *rwq;
 } g_unr;
@@ -482,8 +483,8 @@ static int create_unrestorable(const char *kind)
 	char msg[160];
 	const char *what;
 
-	if (strcmp(kind, "srq") && strcmp(kind, "wq") && strcmp(kind, "rwq")) {
-		fprintf(stderr, "HOLDER_UNRESTORABLE: unknown kind '%s' (want srq, wq or rwq)\n", kind);
+	if (strcmp(kind, "xrc") && strcmp(kind, "wq") && strcmp(kind, "rwq")) {
+		fprintf(stderr, "HOLDER_UNRESTORABLE: unknown kind '%s' (want xrc, wq or rwq)\n", kind);
 		return 2;
 	}
 
@@ -493,12 +494,16 @@ static int create_unrestorable(const char *kind)
 		return 2;
 	}
 
-	if (!strcmp(kind, "srq")) {
-		struct ibv_srq_init_attr sia = { .attr = { .max_wr = 16, .max_sge = 1 } };
+	if (!strcmp(kind, "xrc")) {
+		struct ibv_xrcd_init_attr xia = {
+			.comp_mask = IBV_XRCD_INIT_ATTR_FD | IBV_XRCD_INIT_ATTR_OFLAGS,
+			.fd = -1,
+			.oflags = O_CREAT,
+		};
 
-		what = "ibv_create_srq";
-		g_unr.srq = ibv_create_srq(g_unr.pd, &sia);
-		if (g_unr.srq)
+		what = "ibv_open_xrcd";
+		g_unr.xrcd = ibv_open_xrcd(g_ctx, &xia);
+		if (g_unr.xrcd)
 			return 0;
 		goto fail;
 	}
@@ -551,8 +556,8 @@ static void destroy_unrestorable(void)
 		ibv_destroy_rwq_ind_table(g_unr.rwq);
 	if (g_unr.wq)
 		ibv_destroy_wq(g_unr.wq);
-	if (g_unr.srq)
-		ibv_destroy_srq(g_unr.srq);
+	if (g_unr.xrcd)
+		ibv_close_xrcd(g_unr.xrcd);
 	if (g_unr.cq)
 		ibv_destroy_cq(g_unr.cq);
 	if (g_unr.pd)
