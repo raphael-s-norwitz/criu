@@ -27,7 +27,7 @@ channel at dump: rxe's RESTORE_CQ does not carry the CQ's arm state
 | S1 | no | restore context opened with the ioctl GET_CONTEXT; the image's default async file allocated first |
 | S2 | no | contexts keyed by (ibdev, ctxn); every restore context of a VF open before any closes |
 | S3 | no | image schema for event files and per-object event fields |
-| S4 | no | dump refuses SRQs, WQs and RWQ indirection tables |
+| S4 | no | dump refuses XRC domains, WQs and RWQ indirection tables |
 | P1 | phase 1 | fill and use the schema: classify event files, bind channels and async files at restore, seed counters, carry queued completion events |
 | P2 | phase 2 | carry queued async events (peek and re-queue) |
 
@@ -308,7 +308,7 @@ instead, or keep both and refuse a mismatch.
   fills it. With old images out of scope, restore requires every P1
   field once P1 lands, as the IOVA work requires `iova_bits`.
 
-## S4: dump refusals for SRQs and WQs
+## S4: dump refusals for XRC domains and WQs
 
 The completion-channel precheck generalised to a table of object types
 the restore cannot reproduce, each counted with `INFO_HANDLES` on the
@@ -316,7 +316,7 @@ context, before the suspend:
 
 | object | refusal reason |
 |--------|----------------|
-| `UVERBS_OBJECT_SRQ` | no RESTORE_SRQ; a QP on an SRQ cannot be restored either |
+| `UVERBS_OBJECT_XRCD` | no RESTORE_XRCD (SRQs were refused here until basic SRQs could be restored) |
 | `UVERBS_OBJECT_WQ` | no RESTORE_WQ; raw packet QPs are not planned |
 | `UVERBS_OBJECT_RWQ_IND_TBL` | only exists with WQs |
 
@@ -334,7 +334,9 @@ Differences from today's precheck:
   channel resources.
 - A device without the object type (`INFO_HANDLES` returns `-ENOENT`)
   holds none of it.
-- It covers every driver, so rxe also refuses SRQs and WQs now.
+- It covers every driver, so rxe also refuses XRC domains and WQs. An
+  SRQ on rxe fails the dump in the SRQ walk, since the rxe plugin cannot
+  dump SRQs.
 
 Not in S4, but worth a follow-up: the walker only records PDs, MRs,
 CQs and QPs, and silently omits any other live type, for example an
@@ -476,7 +478,7 @@ Hardware gates (`test/rdma`):
     context's fdinfo must list exactly the mappings it had on the
     source.
 - **S4 refusals** (`run_vfmig_unrestorable_cr.sh`; the holder's
-  `HOLDER_UNRESTORABLE=srq|wq|rwq`): one holder per kind on one VF.
+  `HOLDER_UNRESTORABLE=xrc|wq|rwq`): one holder per kind on one VF.
   The dump fails naming the type, before any suspend or SAVE, and the
   holder keeps working. A kind the VF cannot create is reported and
   skipped.

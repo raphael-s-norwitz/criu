@@ -53,6 +53,16 @@
 #   noasync   the holder closes the context's async event file. criu dump
 #             --leave-running must refuse it, naming the file, with no
 #             SAVE; the tasks keep running and the QP passes traffic.
+#   srq       four basic SRQs, each with an RC QP receiving on it: A with
+#             its limit armed, B fired with the event read, C never armed,
+#             D fired with the event left queued. criu dump
+#             --leave-running must capture each SRQ, B's reported event
+#             and D's queued one; then migrate as above. The restore must
+#             restore the SRQs with their limits and the QPs on them, and
+#             the restored holder must read D's event first, get A's when
+#             A drops below its limit, see receives complete in posting
+#             order and no other SRQ event, and create a new SRQ whose
+#             limit fires.
 #
 # Every restored holder must exit on SIGTERM: destroying a CQ or QP waits
 # until the kernel's count of reported events matches what the process
@@ -95,7 +105,7 @@ IOVA_BITS="${IOVA_BITS:-0}"
 DEV_DIR="/dev/mlx5_vfmig"
 SRC_VF="${SRC_VF:-0}"
 DST_VF="${DST_VF:-1}"
-MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev compch noasync}"
+MODES="${MODES:-migrate leaverun faildump postdump noeth rnrheld asyncev compch noasync srq}"
 IP="${IP:-192.168.250.10}"
 MAC="${MAC:-02:00:00:fa:00:10}"
 WANT_HW="${VFMIG_CR_HW:-auto}"
@@ -262,7 +272,7 @@ command -v systemd-run >/dev/null 2>&1 || need_hw "systemd-run not found"
 PF_NET="$(ls "$PF_DEV/net" 2>/dev/null | head -1)"
 [[ -n "$PF_NET" ]] || need_hw "PF $PF has no netdev (needed to set the VF admin MAC)"
 for m in $MODES; do
-	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev|compch|noasync) ;;
+	case "$m" in migrate|leaverun|faildump|postdump|noeth|rnrheld|asyncev|compch|noasync|srq) ;;
 	*) die "unknown mode '$m'" ;;
 	esac
 done
@@ -418,6 +428,24 @@ expect_comp_channel_state() {
 	grep -aoE 'CQ handle=[0-9]+ .* comp_channel_id=[1-9].*' "$IMG/dump.log" | sed 's/^/  dump captured: /' 
 }
 
+# The dump captured four SRQs through the plugin, B's limit event
+# reported (async_reported=1), D's queued (async_queued=1), and the
+# queued SRQ_LIMIT_REACHED (15) itself.
+expect_srq_state() {
+	local n
+	n="$(grep -acE 'vfmig: dump-srq: ibdev=[^ ]+ handle=[0-9]+ srqn=[0-9]+ ' "$IMG/dump.log")"
+	[[ "$n" == 4 ]] || { grep -a 'dump-srq' "$IMG/dump.log" >&2; fail "plugin dumped $n SRQs, want 4"; }
+	n="$(grep -acE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_reported=0 comp_reported=0 async_queued=0 comp_queued=0$' "$IMG/dump.log")"
+	[[ "$n" == 2 ]] || { grep -a 'SRQ handle=.* events' "$IMG/dump.log" >&2; fail "$n SRQs without events, want 2 (A and C)"; }
+	grep -qaE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_reported=1 comp_reported=0 async_queued=0 comp_queued=0$' \
+		"$IMG/dump.log" || { grep -a 'SRQ handle=.* events' "$IMG/dump.log" >&2; fail "dump did not capture B's reported limit event"; }
+	grep -qaE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_reported=0 comp_reported=0 async_queued=1 comp_queued=0$' \
+		"$IMG/dump.log" || { grep -a 'SRQ handle=.* events' "$IMG/dump.log" >&2; fail "dump did not capture D's queued limit event"; }
+	grep -qaE 'infinibandevent id 0x[0-9a-f]+: queued event 0: type 15 element 0x[0-9a-f]+ object type [1-9][0-9]* handle' \
+		"$IMG/dump.log" || { grep -a 'infinibandevent' "$IMG/dump.log" >&2; fail "dump did not peek D's queued SRQ_LIMIT_REACHED"; }
+	note "dump captured: $(grep -aoE 'dump-srq: .*' "$IMG/dump.log" | sed 's/ibdev=[^ ]* //' | paste -sd';' -)"
+}
+
 # Firmware arm state of the restored channel-bound CQ, from mlx5 debugfs
 # on BDF $1 (read-only; each read is a QUERY_CQ): 9 armed, 6 solicited
 # only, 0xa fired. $2 says when, $3 what it should read.
@@ -444,6 +472,7 @@ run_mode() {
 	[[ "$MODE" == asyncev ]] && HOLDER_EXTRA=comm-est
 	[[ "$MODE" == compch ]] && HOLDER_EXTRA=comp-channel
 	[[ "$MODE" == noasync ]] && HOLDER_EXTRA=close-async
+	[[ "$MODE" == srq ]] && HOLDER_EXTRA=srq
 	mkdir -p "$IMG"
 
 	sect "[$MODE] source"
@@ -531,6 +560,24 @@ run_mode() {
 			"$IMG/restore.log" || { grep -a 'RESTORE_CQ' "$IMG/restore.log" >&2; fail "pie did not restore the second CQ on its channel with its queued event"; }
 		[[ "$(grep -acE 'RESTORE_CQ\(target_handle=[0-9]+, cqe=[0-9]+, comp_channel=1, ' "$IMG/restore.log")" == 2 ]] \
 			|| { grep -a 'RESTORE_CQ' "$IMG/restore.log" >&2; fail "pie did not restore both CQs on the channel"; }
+		;;
+	srq)
+		IMG="$W/img.leaverun"
+		mkdir -p "$IMG"
+		dump 0 --leave-running
+		expect_srq_state
+		IMG="$W/img"
+		dump 0
+		HOLDER_PID=""
+		expect_srq_state
+		migrate_to_dest
+		[[ "$(grep -acE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_SRQ\(target_handle=[0-9]+, driver_id=[0-9]+\) ok' "$IMG/restore.log")" == 4 ]] \
+			|| { grep -a 'RESTORE_SRQ' "$IMG/restore.log" >&2; fail "pie did not restore 4 SRQs"; }
+		[[ "$(grep -acE 'uobj DAG: SRQ handle=[0-9]+ queued for pie: .* limit=4 ' "$IMG/restore.log")" == 1 &&
+		   "$(grep -acE 'uobj DAG: SRQ handle=[0-9]+ queued for pie: .* limit=0 ' "$IMG/restore.log")" == 3 ]] \
+			|| { grep -a 'SRQ handle=.* queued for pie' "$IMG/restore.log" >&2; fail "want one SRQ restored with limit 4 and three with 0"; }
+		[[ "$(grep -acE 'uobj DAG: QP handle=[0-9]+ queued for pie: .* on an SRQ ' "$IMG/restore.log")" == 4 ]] \
+			|| { grep -a 'QP handle=.* queued for pie' "$IMG/restore.log" >&2; fail "want 4 QPs restored on SRQs"; }
 		;;
 	noasync)
 		dump 1 --leave-running
