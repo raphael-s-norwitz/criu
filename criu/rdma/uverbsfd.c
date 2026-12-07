@@ -544,6 +544,7 @@ static const struct {
 	const char *reason;
 } rdma_unrestorable_objs[] = {
 	{ UVERBS_OBJECT_SRQ, "SRQ", "there is no RESTORE_SRQ, and a QP on an SRQ cannot be restored either" },
+	{ UVERBS_OBJECT_XRCD, "XRC domain", "there is no RESTORE_XRCD" },
 	{ UVERBS_OBJECT_WQ, "WQ", "there is no RESTORE_WQ" },
 	{ UVERBS_OBJECT_RWQ_IND_TBL, "RWQ indirection table", "it only exists with WQs, which are not restored" },
 };
