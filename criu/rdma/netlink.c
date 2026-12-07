@@ -200,8 +200,19 @@ static int rdma_nl_dump(int sk, uint16_t nlmsg_type, const void *req_data, size_
 		for (hdr = (struct nlmsghdr *)buf; NLMSG_OK(hdr, n); hdr = NLMSG_NEXT(hdr, n)) {
 			if (hdr->nlmsg_seq != RDMA_NL_SEQ)
 				continue;
-			if (hdr->nlmsg_type == NLMSG_DONE)
+			if (hdr->nlmsg_type == NLMSG_DONE) {
+				/* A dump the kernel could not finish ends with its error here. */
+				int err = 0;
+
+				if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(err)))
+					memcpy(&err, NLMSG_DATA(hdr), sizeof(err));
+				if (err < 0) {
+					pr_err("rdma nl dump type=%#x ended early: %d (%s)\n", nlmsg_type, err,
+					       strerror(-err));
+					ret = err;
+				}
 				goto done;
+			}
 			if (hdr->nlmsg_type == NLMSG_ERROR) {
 				struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(hdr);
 
