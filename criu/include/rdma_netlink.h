@@ -68,10 +68,10 @@ int rdma_nl_for_each_context(rdma_nl_ctx_cb_t cb, void *arg);
  * on a given ibdev and surface the hw-agnostic attrs the kernel emits
  * via NLDEV today.
  *
- * v0 wires PD (T1.1), MR (T1.2), CQ (T1.3), and QP (T1.4 dump-side
- * discovery); the SRQ arm lands in its own milestone as the enum and
- * the per-type leaf union grow (append-only, so the e->pd.* / e->mr.*
- * / e->cq.* / e->qp.* access pattern below stays stable).
+ * v0 wires PD (T1.1), MR (T1.2), CQ (T1.3), QP (T1.4 dump-side
+ * discovery) and SRQ. The enum and the per-type leaf union are
+ * append-only, so the e->pd.* / e->mr.* / e->cq.* / e->qp.* / e->srq.*
+ * access pattern below stays stable.
  *
  * Each per-resource walker takes a single ibdev (named by dev_index,
  * the same kernel-side index returned by rdma_nl_for_each_context).
@@ -114,7 +114,17 @@ int rdma_nl_for_each_context(rdma_nl_ctx_cb_t cb, void *arg);
  *   QP entry is an xref source but never a target. The driver-private
  *   QP wire state (AV, cursors, ring vm_pgoffs, user_handle) is NOT in
  *   NLDEV -- the R3 QP dump reads it per-handle via the plugin's
- *   QUERY_QP (a follow-on milestone).
+ *   QUERY_QP (a follow-on milestone). qp.srqn (RES_SRQN, the restrack
+ *   id of the SRQ the QP receives on -- the R3XR_SRQ xref target) is
+ *   set only for a QP on an SRQ, and only by a kernel that emits it
+ *   (has_srqn).
+ *
+ * Field availability for SRQ tracks the kernel's fill_res_srq_entry:
+ *   restrack_id (RES_SRQN), srq.srq_type (RES_TYPE), srq.pdn (RES_PDN,
+ *   the parent PD's restrack id and the ufile join key, since the entry
+ *   has no ctxn) and ufile_handle (RES_HANDLE) are set for user SRQs.
+ *   srq.has_qps says whether the entry's nested QP list names any QP;
+ *   the list itself is not parsed.
  *
  * Per-uobject ufile_handle (the per-ufile obj->id user code holds in
  * its restored memory) is emitted by the kernel for every
@@ -138,6 +148,7 @@ enum rdma_nl_res_type {
 	RDMA_NL_RES_MR,
 	RDMA_NL_RES_CQ,
 	RDMA_NL_RES_QP,
+	RDMA_NL_RES_SRQ,
 };
 
 struct rdma_nl_res_entry {
@@ -206,7 +217,15 @@ struct rdma_nl_res_entry {
 			uint32_t send_cqn;
 			bool has_recv_cqn;
 			uint32_t recv_cqn;
+			bool has_srqn;
+			uint32_t srqn; /* SRQ restrack id (R3XR_SRQ target) */
 		} qp;
+		struct {
+			uint8_t srq_type; /* RES_TYPE: enum ib_srq_type */
+			bool has_pdn;
+			uint32_t pdn; /* parent PD restrack id (R3XR_PARENT_PD target) */
+			bool has_qps;
+		} srq;
 	};
 };
 

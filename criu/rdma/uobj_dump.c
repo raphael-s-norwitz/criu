@@ -5,9 +5,9 @@
  * uverbs-context capture pass in uverbsfd.c *before* the datapath
  * freeze: for each in-tree ucontext, asks NLDEV to enumerate its
  * uobjects and, per class, issues the live queries the entry needs
- * (core QUERY_MR, the standard QUERY_QP for cap, core
- * CHECKPOINT_QUERY_EVENTS for CQ and QP event state, and the owning
- * plugin's QUERY_CQ / QUERY_QP). Each built rdma_uobj_entry is packed
+ * (core QUERY_MR, the standard QUERY_QP for cap and QUERY_SRQ for sizes,
+ * core CHECKPOINT_QUERY_EVENTS for CQ, QP and SRQ event state, and the
+ * owning plugin's per-object queries). Each built rdma_uobj_entry is packed
  * into an in-memory capture list with its ufile_id deferred.
  *
  * Phase 2 -- emit (rdma_emit_uobj_dag), at end-of-dump, after every
@@ -30,8 +30,7 @@
  * CQ: NLDEV supplies identity + the parent-PD/send-CQ/recv-CQ xrefs,
  * and the owning plugin (RDMA_DUMP_UOBJ_QP) supplies the driver-private
  * wire state + user_handle via QUERY_QP, and the hw-agnostic create-time
- * cap comes from the standard QUERY_QP verb issued in core. The SRQ arm
- * lands with its milestone.
+ * cap comes from the standard QUERY_QP verb issued in core.
  *
  * Field provenance is documented inline in images/rdma_uobj.proto.
  * Briefly:
@@ -50,6 +49,10 @@
  *     state (rxe: the source ring mmap vm_pgoff) is not in NLDEV, so
  *     the owning plugin QUERY_CQ's the holder's dup'd cdev fd and packs
  *     it into the entry's plugin_blob.
+ *   * SRQ, like MR, joins through its parent pdn; its sizes and armed
+ *     limit come from the standard QUERY_SRQ, its queue state from the
+ *     owning plugin. A QP on an SRQ names it by RES_SRQN, which the QP
+ *     walk records as an R3XR_SRQ xref.
  *
  * Failure policy:
  *   * Netlink failure on a PD/MR/CQ/QP walk -> hard fail. We've already
@@ -60,6 +63,8 @@
  *   * An in-tree QP missing a restore prerequisite (RES_HANDLE, or
  *     either RES_SEND_CQN/RES_RECV_CQN) -> hard fail, surfacing the
  *     kernel-version requirement at dump time.
+ *   * A non-basic SRQ, or an SRQ with QPs that no QP entry names (the
+ *     kernel lacks RES_SRQN on QPs) -> hard fail.
  *   * Image open / write failure -> hard fail.
  *   * An NLDEV PD/MR/CQ/QP that doesn't map to any in-tree ufile ->
  *     silently dropped (kernel resource, or a userspace resource
@@ -193,7 +198,7 @@ struct rdma_uobj_events {
 _Static_assert(sizeof(struct rdma_uobj_events) == 32, "struct ib_uverbs_uobj_events is 32 bytes");
 
 /*
- * @ev is a CQ's or QP's event state as rdma_capture_event_state() read
+ * @ev is a CQ's, QP's or SRQ's event state as rdma_capture_event_state() read
  * it after the suspend (@has_ev), which emit writes over the packed
  * entry's.
  */
@@ -369,6 +374,9 @@ static int dmabuf_fds_append(int fd, uint32_t *index_out)
 #ifndef UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP
 #define UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP 2
 #endif
+#ifndef UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_SRQ_HANDLE
+#define UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_SRQ_HANDLE 3
+#endif
 
 #ifndef UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS
 #define UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS 6
@@ -451,7 +459,7 @@ static int rdma_query_default_async(const struct rdma_dumped_ufile *uf, uint32_t
 	return ioctl(uf->holder_uctx_fd, RDMA_VERBS_IOCTL, &cmd) < 0 ? -errno : 0;
 }
 
-/* The objects with event state: CQs and QPs. */
+/* The objects with event state: CQs, QPs and SRQs. */
 static const char *uobj_event_obj_name(int type)
 {
 	switch (type) {
@@ -459,13 +467,15 @@ static const char *uobj_event_obj_name(int type)
 		return "CQ";
 	case R3_UOBJ_TYPE__R3UT_QP:
 		return "QP";
+	case R3_UOBJ_TYPE__R3UT_SRQ:
+		return "SRQ";
 	}
 	return NULL;
 }
 
 /*
  * CHECKPOINT_QUERY_EVENTS on @cmd_fd (a dup sharing the dumpee's
- * ucontext) for the CQ or QP (@type) at ufile handle @handle. Core
+ * ucontext) for the CQ, QP or SRQ (@type) at ufile handle @handle. Core
  * uverb, so driver-agnostic; @driver_id must still match the context.
  * Returns 0 or -errno.
  */
@@ -489,6 +499,9 @@ static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, int type, uint
 	case R3_UOBJ_TYPE__R3UT_QP:
 		cmd.attrs[0].attr_id = UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE;
 		break;
+	case R3_UOBJ_TYPE__R3UT_SRQ:
+		cmd.attrs[0].attr_id = UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_SRQ_HANDLE;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -507,7 +520,7 @@ static int rdma_query_uobj_events(int cmd_fd, uint32_t driver_id, int type, uint
 }
 
 /*
- * Read the event state of the CQ or QP (@type) at @handle into @ev,
+ * Read the event state of the CQ, QP or SRQ (@type) at @handle into @ev,
  * refusing an object with no async event file: its events are dropped
  * on the source, and the restore verbs need one.
  */
@@ -548,6 +561,14 @@ static void uobj_cq_set_events(RdmaCqAttrs *a, const struct rdma_uobj_events *ev
 static void uobj_qp_set_events(RdmaQpAttrs *a, const struct rdma_uobj_events *ev)
 {
 	a->has_async_file_id = a->has_async_events_reported = true;
+	a->async_file_id = ev->async_file_id;
+	a->async_events_reported = ev->async_events_reported;
+}
+
+static void uobj_srq_set_events(RdmaSrqAttrs *a, const struct rdma_uobj_events *ev)
+{
+	a->has_user_handle = a->has_async_file_id = a->has_async_events_reported = true;
+	a->user_handle = ev->user_handle;
 	a->async_file_id = ev->async_file_id;
 	a->async_events_reported = ev->async_events_reported;
 }
@@ -865,10 +886,54 @@ static int rdma_send_query_qp(int cmd_fd, uint32_t handle, struct ib_uverbs_quer
 	return 0;
 }
 
+/*
+ * The standard QUERY_SRQ verb, write ABI like QUERY_QP (there is no ioctl
+ * method). Returns the SRQ's usable max_wr and max_sge and its armed
+ * limit (0 once the limit event has fired). Returns 0 or -errno.
+ */
+static int rdma_send_query_srq(int cmd_fd, uint32_t handle, struct ib_uverbs_query_srq_resp *resp)
+{
+	struct {
+		struct ib_uverbs_cmd_hdr hdr;
+		struct ib_uverbs_query_srq cmd;
+	} req = {};
+	ssize_t rc;
+
+	_Static_assert(sizeof(req) % 4 == 0, "QUERY_SRQ request must be a whole number of 4-byte words");
+	_Static_assert(sizeof(*resp) % 4 == 0, "QUERY_SRQ response must be a whole number of 4-byte words");
+
+	memset(resp, 0, sizeof(*resp));
+
+	req.hdr.command = IB_USER_VERBS_CMD_QUERY_SRQ;
+	req.hdr.in_words = sizeof(req) / 4;
+	req.hdr.out_words = sizeof(*resp) / 4;
+	req.cmd.response = (uintptr_t)resp;
+	req.cmd.srq_handle = handle;
+
+	rc = write(cmd_fd, &req, sizeof(req));
+	if (rc < 0)
+		return -errno;
+	if (rc != sizeof(req))
+		return -EIO;
+	return 0;
+}
+
 /* pdn -> owning in-tree ufile, built by the PD walk for the MR join. */
 struct uobj_pd_ref {
 	uint32_t pdn;
 	struct rdma_dumped_ufile *uf;
+};
+
+/*
+ * An SRQ the SRQ walk emitted. The QP walk marks it @named when a QP
+ * entry carries its srqn; one with @has_qps left unnamed means the
+ * kernel does not put RES_SRQN on QP entries.
+ */
+struct uobj_srq_ref {
+	uint32_t srqn;
+	const struct rdma_dumped_ufile *uf;
+	bool has_qps;
+	bool named;
 };
 
 /* Per-ibdev book-keeping built up during a uobj DAG dump. */
@@ -884,6 +949,10 @@ struct uobj_ibdev {
 	/* pdn -> ufile map, populated by the PD walk, read by the MR walk. */
 	struct uobj_pd_ref *pd_map;
 	size_t n_pd_map;
+
+	/* SRQs, populated by the SRQ walk, read by the QP walk. */
+	struct uobj_srq_ref *srq_map;
+	size_t n_srq_map;
 
 	struct list_head link;
 };
@@ -988,6 +1057,27 @@ static struct rdma_dumped_ufile *uobj_ibdev_ufile_by_pdn(const struct uobj_ibdev
 	for (size_t i = 0; i < ib->n_pd_map; i++)
 		if (ib->pd_map[i].pdn == pdn)
 			return ib->pd_map[i].uf;
+	return NULL;
+}
+
+static int uobj_ibdev_srq_map_add(struct uobj_ibdev *ib, uint32_t srqn, const struct rdma_dumped_ufile *uf,
+				  bool has_qps)
+{
+	void *p = xrealloc(ib->srq_map, (ib->n_srq_map + 1) * sizeof(*ib->srq_map));
+
+	if (!p)
+		return -1;
+	ib->srq_map = p;
+	ib->srq_map[ib->n_srq_map] = (struct uobj_srq_ref){ .srqn = srqn, .uf = uf, .has_qps = has_qps };
+	ib->n_srq_map++;
+	return 0;
+}
+
+static struct uobj_srq_ref *uobj_ibdev_srq_by_srqn(const struct uobj_ibdev *ib, uint32_t srqn)
+{
+	for (size_t i = 0; i < ib->n_srq_map; i++)
+		if (ib->srq_map[i].srqn == srqn)
+			return &ib->srq_map[i];
 	return NULL;
 }
 
@@ -1316,6 +1406,122 @@ static int uobj_cq_cb(const struct rdma_nl_res_entry *e, void *arg)
 }
 
 /*
+ * SRQ callback: join to the owning ufile through the parent pdn (the
+ * entry has no ctxn), read the sizes and the armed limit with the
+ * standard QUERY_SRQ, and hand off to the owning plugin for the queue
+ * state. Emits one R3UT_SRQ entry with a R3XR_PARENT_PD xref, and
+ * records the SRQ for the QP walk to bind QPs to.
+ *
+ * Only basic SRQs restore: an XRC SRQ needs an XRC domain and a tag
+ * matching SRQ needs its tag state, neither of which can be restored.
+ */
+static int uobj_srq_cb(const struct rdma_nl_res_entry *e, void *arg)
+{
+	struct uobj_walk_ctx *w = arg;
+	struct rdma_dumped_ufile *uf;
+	struct ib_uverbs_query_srq_resp resp;
+	ProtobufCBinaryData plugin_blob = {};
+	struct rdma_uobj_events ev;
+	RdmaUobjEntry pe;
+	RdmaSrqAttrs attrs;
+	RdmaUobjXref xref;
+	RdmaUobjXref *xrefs[1];
+	int rc;
+
+	if (!e->has_restrack_id || !e->srq.has_pdn) {
+		w->n_dropped++;
+		return 0;
+	}
+	uf = uobj_ibdev_ufile_by_pdn(w->ib, e->srq.pdn);
+	if (!uf) {
+		w->n_dropped++;
+		return 0;
+	}
+
+	if (e->srq.srq_type != 0 /* IB_SRQT_BASIC */) {
+		pr_err("uobj DAG: SRQ srqn=%u on ibdev=%s is of type %u; only basic SRQs can be restored\n",
+		       e->restrack_id, w->ib->ibdev, e->srq.srq_type);
+		return (w->err = -1);
+	}
+	if (!e->has_ufile_handle) {
+		pr_err("uobj DAG: SRQ srqn=%u on ibdev=%s (pdn=%u) has no RES_HANDLE; cannot restore\n",
+		       e->restrack_id, w->ib->ibdev, e->srq.pdn);
+		return (w->err = -1);
+	}
+	if (uf->holder_uctx_fd < 0) {
+		pr_err("uobj DAG: SRQ srqn=%u on ibdev=%s has no holder cdev fd (dup failed at dump); "
+		       "cannot QUERY_SRQ\n",
+		       e->restrack_id, w->ib->ibdev);
+		return (w->err = -1);
+	}
+
+	rc = rdma_send_query_srq(uf->holder_uctx_fd, e->ufile_handle, &resp);
+	if (rc) {
+		pr_err("uobj DAG: QUERY_SRQ(handle=%u) on ibdev=%s failed: %d (%s)\n", e->ufile_handle,
+		       w->ib->ibdev, rc, strerror(-rc));
+		return (w->err = -1);
+	}
+
+	rdma_uobj_entry__init(&pe);
+	pe.hw_driver_id = uf->criu_driver;
+	pe.type = R3_UOBJ_TYPE__R3UT_SRQ;
+	pe.has_restrack_id = true;
+	pe.restrack_id = e->restrack_id;
+	pe.has_ufile_handle = true;
+	pe.ufile_handle = e->ufile_handle;
+
+	rdma_srq_attrs__init(&attrs);
+	attrs.has_srq_type = true;
+	attrs.srq_type = e->srq.srq_type;
+	attrs.has_max_wr = true;
+	attrs.max_wr = resp.max_wr;
+	attrs.has_max_sge = true;
+	attrs.max_sge = resp.max_sge;
+	attrs.has_limit = true;
+	attrs.limit = resp.srq_limit;
+	pe.srq = &attrs;
+
+	/* Rewritten at emit from the state read after the suspend. */
+	if (uobj_capture_events(uf, R3_UOBJ_TYPE__R3UT_SRQ, e->ufile_handle, &ev))
+		return (w->err = -1);
+	uobj_srq_set_events(&attrs, &ev);
+
+	rc = rdma_dispatch_dump_uobj_srq(uf->criu_driver, uf->ibdev, uf->kernel_driver_id, uf->holder_uctx_fd,
+					 e->ufile_handle, uf->pid, &attrs, &plugin_blob);
+	if (rc) {
+		pr_err("uobj DAG: per-SRQ dispatch failed for srqn=%u on ibdev=%s handle=%u: %d (%s)\n",
+		       e->restrack_id, w->ib->ibdev, e->ufile_handle, rc, strerror(rc < 0 ? -rc : rc));
+		free(plugin_blob.data);
+		return (w->err = -1);
+	}
+	if (plugin_blob.data && plugin_blob.len > 0) {
+		pe.has_plugin_blob = true;
+		pe.plugin_blob = plugin_blob;
+	}
+
+	rdma_uobj_xref__init(&xref);
+	xref.role = R3_XREF_ROLE__R3XR_PARENT_PD;
+	xref.target_type = R3_UOBJ_TYPE__R3UT_PD;
+	xref.target_restrack_id = e->srq.pdn;
+	xrefs[0] = &xref;
+	pe.n_xref = 1;
+	pe.xref = xrefs;
+
+	rc = uobj_emit(w, uf, &pe);
+	free(plugin_blob.data);
+	if (rc < 0) {
+		pr_err("uobj DAG: capture(pack) failed for SRQ srqn=%u\n", e->restrack_id);
+		return -1;
+	}
+
+	if (uobj_ibdev_srq_map_add(w->ib, e->restrack_id, uf, e->srq.has_qps) < 0)
+		return (w->err = -1);
+
+	w->n_emitted++;
+	return 0;
+}
+
+/*
  * QP callback: join to the owning ufile through the parent pdn (QPs,
  * like MRs, carry no ctxn in NLDEV), and emit one R3UT_QP entry from
  * the hw-agnostic identity NLDEV surfaces (type/state/qpn/psns/port),
@@ -1341,11 +1547,12 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 	struct ib_uverbs_query_qp_resp qp_resp;
 	ProtobufCBinaryData plugin_blob = {};
 	struct rdma_uobj_events ev;
+	struct uobj_srq_ref *srq = NULL;
 	RdmaUobjEntry pe;
 	RdmaQpAttrs attrs;
 	RdmaQpCap cap;
-	RdmaUobjXref xr_pd, xr_scq, xr_rcq;
-	RdmaUobjXref *xrefs[3];
+	RdmaUobjXref xr_pd, xr_scq, xr_rcq, xr_srq;
+	RdmaUobjXref *xrefs[4];
 	int rc;
 
 	if (!e->qp.has_pdn) {
@@ -1357,6 +1564,17 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 		/* Parent PD not in-tree (kernel/other-ucontext QP): drop. */
 		w->n_dropped++;
 		return 0;
+	}
+
+	if (e->qp.has_srqn) {
+		srq = uobj_ibdev_srq_by_srqn(w->ib, e->qp.srqn);
+		if (!srq || srq->uf != uf) {
+			pr_err("uobj DAG: QP lqpn=%u on ibdev=%s receives on SRQ srqn=%u, which is not an SRQ "
+			       "of its context\n",
+			       e->qp.lqpn, w->ib->ibdev, e->qp.srqn);
+			return (w->err = -1);
+		}
+		srq->named = true;
 	}
 
 	if (!e->has_ufile_handle) {
@@ -1480,6 +1698,13 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 	xrefs[1] = &xr_scq;
 	xrefs[2] = &xr_rcq;
 	pe.n_xref = 3;
+	if (srq) {
+		rdma_uobj_xref__init(&xr_srq);
+		xr_srq.role = R3_XREF_ROLE__R3XR_SRQ;
+		xr_srq.target_type = R3_UOBJ_TYPE__R3UT_SRQ;
+		xr_srq.target_restrack_id = srq->srqn;
+		xrefs[pe.n_xref++] = &xr_srq;
+	}
 	pe.xref = xrefs;
 
 	if (uobj_emit(w, uf, &pe) < 0) {
@@ -1552,8 +1777,8 @@ int rdma_capture_uobj_dag(void)
 
 	/*
 	 * 3. Per-ibdev walk: PDs first (their pdn -> ufile map is the join
-	 * key the QP and MR walks resolve parents against), then CQs, QPs, the
-	 * fence, and MRs last. The walk
+	 * key the SRQ, QP and MR walks resolve parents against), then CQs,
+	 * SRQs, QPs, the fence, and MRs last. The walk
 	 * runs before the datapath freeze, so the QP NLDEV fill's firmware
 	 * QUERY_QP and CRIU's per-QP cap query hit a live command ring; the
 	 * built entries are packed into the capture list (ufile_id deferred)
@@ -1563,6 +1788,7 @@ int rdma_capture_uobj_dag(void)
 		struct uobj_walk_ctx w = { .ib = ib };
 		int pd_emitted, pd_dropped;
 		int cq_emitted, cq_dropped;
+		int srq_emitted, srq_dropped;
 		int qp_emitted, qp_dropped;
 		int r;
 
@@ -1594,6 +1820,17 @@ int rdma_capture_uobj_dag(void)
 		cq_dropped = w.n_dropped;
 		w.n_emitted = w.n_dropped = 0;
 
+		/* SRQs join by pdn, and the QP walk binds QPs to them. */
+		r = rdma_nl_for_each_resource(ib->dev_index, ib->ibdev, RDMA_NL_RES_SRQ, uobj_srq_cb, &w);
+		if (r < 0 || w.err) {
+			pr_err("uobj DAG: srq walk failed on ibdev '%s' (idx=%u): r=%d err=%d\n", ib->ibdev,
+			       ib->dev_index, r, w.err);
+			goto out;
+		}
+		srq_emitted = w.n_emitted;
+		srq_dropped = w.n_dropped;
+		w.n_emitted = w.n_dropped = 0;
+
 		/*
 		 * QPs join by pdn, so the PD walk must precede them; their
 		 * SEND_CQ/RECV_CQ xref targets are CQ entries, but image order
@@ -1611,6 +1848,15 @@ int rdma_capture_uobj_dag(void)
 		qp_emitted = w.n_emitted;
 		qp_dropped = w.n_dropped;
 		w.n_emitted = w.n_dropped = 0;
+
+		for (size_t i = 0; i < ib->n_srq_map; i++) {
+			if (!ib->srq_map[i].has_qps || ib->srq_map[i].named)
+				continue;
+			pr_err("uobj DAG: SRQ srqn=%u on ibdev=%s has QPs, but no QP entry names it (the kernel "
+			       "does not report RES_SRQN on QPs); cannot bind its QPs on restore\n",
+			       ib->srq_map[i].srqn, ib->ibdev);
+			goto out;
+		}
 
 		/*
 		 * Hold peers' traffic off this ibdev before the MR walk unbinds
@@ -1639,9 +1885,10 @@ int rdma_capture_uobj_dag(void)
 		}
 
 		pr_info("uobj DAG: ibdev=%s pd(emitted=%d dropped=%d) mr(emitted=%d dropped=%d) "
-			"cq(emitted=%d dropped=%d) qp(emitted=%d dropped=%d) (in-tree-ufiles=%zu)\n",
+			"cq(emitted=%d dropped=%d) srq(emitted=%d dropped=%d) qp(emitted=%d dropped=%d) "
+			"(in-tree-ufiles=%zu)\n",
 			ib->ibdev, pd_emitted, pd_dropped, w.n_emitted, w.n_dropped, cq_emitted, cq_dropped,
-			qp_emitted, qp_dropped, ib->n_ufiles);
+			srq_emitted, srq_dropped, qp_emitted, qp_dropped, ib->n_ufiles);
 	}
 
 	ret = 0;
@@ -1650,6 +1897,7 @@ out:
 		list_del(&ib->link);
 		xfree(ib->ufiles);
 		xfree(ib->pd_map);
+		xfree(ib->srq_map);
 		xfree(ib);
 	}
 	/*
@@ -1752,8 +2000,8 @@ static int uobj_check_event_files(void)
 /*
  * Emit phase: serialize the captured uobjects to rdma_uobj.img, binding
  * each entry's ufile_id from its ufile's now-assigned uvfe_id (back-
- * filled by dump_uverbsfile() during file collection), and each CQ's
- * and QP's event state from rdma_capture_event_state(). Order-
+ * filled by dump_uverbsfile() during file collection), and each CQ's,
+ * QP's and SRQ's event state from rdma_capture_event_state(). Order-
  * insensitive, runs after the memory snapshot and before SAVE. Drains
  * the capture + ufile lists.
  */
@@ -1792,6 +2040,8 @@ int rdma_emit_uobj_dag(void)
 			uobj_cq_set_events(e->cq, &c->ev);
 		if (c->has_ev && e->qp)
 			uobj_qp_set_events(e->qp, &c->ev);
+		if (c->has_ev && e->srq)
+			uobj_srq_set_events(e->srq, &c->ev);
 
 		if (pb_write_one(img, e, PB_RDMA_UOBJ) < 0) {
 			pr_err("uobj DAG: pb_write_one(rdma_uobj.img) failed for ufile_id=%#x type=%u\n",

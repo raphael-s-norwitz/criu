@@ -1047,3 +1047,57 @@ int rdma_dispatch_resume_ibdev(const UverbsFileEntry *uvfe)
 
 	return fn(uvfe);
 }
+
+/*
+ * Dump-side per-SRQ dispatch. Keys on provided-driver alone, then checks
+ * the hook: a matched plugin without it is a driver that cannot restore
+ * SRQs, which must fail the dump by name rather than as "no plugin".
+ */
+int rdma_dispatch_dump_uobj_srq(uint32_t criu_driver, const char *ibdev, uint32_t kernel_driver_id, int lfd,
+				uint32_t ufile_handle, pid_t pid, const RdmaSrqAttrs *srq_attrs,
+				ProtobufCBinaryData *plugin_blob)
+{
+	plugin_desc_t *this;
+	plugin_desc_t *winner = NULL;
+	const char *winner_name = NULL;
+	CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ_t *fn;
+
+	list_for_each_entry(this, &cr_plugin_ctl.head, list) {
+		const int *p;
+
+		if (!this->d || !this->dlhandle)
+			continue;
+		p = (const int *)dlsym(this->dlhandle, CR_PLUGIN_RDMA_PROVIDED_DRIVER_SYM);
+		if (!p)
+			continue;
+		if ((uint32_t)*p != criu_driver)
+			continue;
+
+		if (winner) {
+			pr_err("SRQ dump (ibdev=%s handle=%u): multiple plugins declare cr_rdma_provided_driver=%u "
+			       "('%s' and '%s'); operator's plugin set is inconsistent.\n",
+			       ibdev ?: "?", ufile_handle, criu_driver, winner_name, this->d->name);
+			return -EEXIST;
+		}
+		winner = this;
+		winner_name = this->d->name;
+	}
+
+	if (!winner) {
+		pr_err("SRQ dump (ibdev=%s handle=%u): no loaded RDMA plugin exports cr_rdma_provided_driver=%u; "
+		       "cannot capture per-SRQ driver state.\n",
+		       ibdev ?: "?", ufile_handle, criu_driver);
+		return -ENOENT;
+	}
+
+	fn = winner->d->hooks[CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ];
+	if (!fn) {
+		pr_err("SRQ dump (ibdev=%s handle=%u): plugin '%s' cannot dump SRQs\n", ibdev ?: "?", ufile_handle,
+		       winner_name);
+		return -EOPNOTSUPP;
+	}
+
+	pr_debug("SRQ dump: dispatching DUMP_UOBJ_SRQ to plugin '%s' (criu_driver=%u ibdev=%s handle=%u)\n",
+		 winner_name, criu_driver, ibdev ?: "?", ufile_handle);
+	return fn(ibdev, kernel_driver_id, lfd, ufile_handle, pid, srq_attrs, plugin_blob);
+}

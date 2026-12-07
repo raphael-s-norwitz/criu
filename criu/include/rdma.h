@@ -388,6 +388,17 @@ int rdma_dispatch_restore_pd_uhw_pack(uint32_t criu_driver, const RdmaUobjEntry 
 int rdma_dispatch_restore_mr_uhw_pack(uint32_t criu_driver, const RdmaUobjEntry *e, struct rdma_uhw_spec *uhw);
 
 /*
+ * Per-SRQ dump dispatch (criu/rdma/plugin_api.c), keyed by @criu_driver
+ * like the CQ and QP ones: CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ, which
+ * mallocs the SRQ's driver queue state into @plugin_blob (caller frees).
+ * A matched plugin without the hook fails with -EOPNOTSUPP. Returns 0 on
+ * success, negative errno on no/ambiguous match or hook failure.
+ */
+int rdma_dispatch_dump_uobj_srq(uint32_t criu_driver, const char *ibdev, uint32_t kernel_driver_id, int lfd,
+				uint32_t ufile_handle, pid_t pid, const RdmaSrqAttrs *srq_attrs,
+				ProtobufCBinaryData *plugin_blob);
+
+/*
  * Restore-side per-CQ timing selector (criu/rdma/plugin_api.c):
  *
  *   rdma_dispatch_restore_cq_needs_pie()

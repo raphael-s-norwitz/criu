@@ -465,9 +465,8 @@ int rdma_nl_for_each_ibdev(rdma_nl_ibdev_cb_t cb, void *arg)
  * inside which sit zero or more RES_<TYPE>_ENTRY nested children, each
  * carrying that resource's per-attr leaves.
  *
- * v0 wires PD (T1.1), MR (T1.2), CQ (T1.3), and QP (T1.4 dump-side
- * discovery); the SRQ arm is added in its milestone as the res_types
- * table and the parse switch grow.
+ * v0 wires PD (T1.1), MR (T1.2), CQ (T1.3), QP (T1.4 dump-side
+ * discovery) and SRQ.
  */
 struct res_walk_ctx {
 	rdma_nl_res_cb_t user_cb;
@@ -502,6 +501,8 @@ static const struct res_type_info {
 	/* QP carries no restrack id of its own in NLDEV (restrack_attr = 0). */
 	[RDMA_NL_RES_QP] = { RDMA_NLDEV_CMD_RES_QP_GET, RDMA_NLDEV_ATTR_RES_QP, RDMA_NLDEV_ATTR_RES_QP_ENTRY, 0,
 			     "qp" },
+	[RDMA_NL_RES_SRQ] = { RDMA_NLDEV_CMD_RES_SRQ_GET, RDMA_NLDEV_ATTR_RES_SRQ, RDMA_NLDEV_ATTR_RES_SRQ_ENTRY,
+			      RDMA_NLDEV_ATTR_RES_SRQN, "srq" },
 };
 
 /*
@@ -626,6 +627,27 @@ static int parse_res_entry(struct nlattr *entry, const struct res_type_info *inf
 			e->qp.has_recv_cqn = true;
 			e->qp.recv_cqn = nla_get_u32(tb[RDMA_NLDEV_ATTR_RES_RECV_CQN]);
 		}
+		/* The SRQ the QP receives on; absent on a kernel without it. */
+		if (tb[RDMA_NLDEV_ATTR_RES_SRQN]) {
+			e->qp.has_srqn = true;
+			e->qp.srqn = nla_get_u32(tb[RDMA_NLDEV_ATTR_RES_SRQN]);
+		}
+		break;
+	case RDMA_NL_RES_SRQ:
+		if (tb[RDMA_NLDEV_ATTR_RES_TYPE])
+			e->srq.srq_type = nla_get_u8(tb[RDMA_NLDEV_ATTR_RES_TYPE]);
+		/* Like the QP's, the SRQ entry has no ctxn: it joins by PDN. */
+		if (tb[RDMA_NLDEV_ATTR_RES_PDN]) {
+			e->srq.has_pdn = true;
+			e->srq.pdn = nla_get_u32(tb[RDMA_NLDEV_ATTR_RES_PDN]);
+		}
+		/*
+		 * Only whether the nested QP list names any QP: QPs are joined
+		 * to their SRQ through their own RES_SRQN, and the list is
+		 * only a check that the kernel emits it.
+		 */
+		if (tb[RDMA_NLDEV_ATTR_RES_QP] && nla_len(tb[RDMA_NLDEV_ATTR_RES_QP]) > 0)
+			e->srq.has_qps = true;
 		break;
 	}
 	return 0;

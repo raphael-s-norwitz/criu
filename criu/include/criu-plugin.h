@@ -514,6 +514,26 @@ enum {
 	 */
 	CR_PLUGIN_HOOK__RDMA_SAVE_IBDEV = 31,
 
+	/*
+	 * RDMA per-SRQ dump-side capture. The SRQ twin of RDMA_DUMP_UOBJ_CQ:
+	 * dispatched by the R3 uobject walker (uobj_srq_cb) once per basic
+	 * SRQ, to the plugin whose cr_rdma_provided_driver matches the
+	 * owning ucontext's criu_driver.
+	 *
+	 * The plugin packs the SRQ's driver queue state into @plugin_blob
+	 * (malloc'd; mlx5: struct mlx5_ib_restore_srq_req from
+	 * VFMIG_QUERY_SRQ on @lfd). Core has already filled @srq_attrs and
+	 * the plugin must not change it.
+	 *
+	 * Unlike the CQ and QP dump hooks, a matched plugin that does not
+	 * register this one fails the dump with -EOPNOTSUPP: that driver
+	 * cannot restore SRQs.
+	 *
+	 * Return: 0 on success, negative errno on failure (aborts the
+	 * dump).
+	 */
+	CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ = 32,
+
 	CR_PLUGIN_HOOK__MAX
 };
 
@@ -606,6 +626,9 @@ DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_SUSPEND_IBDEV, const char *ibdev, 
 DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_RESUME_IBDEV, const UverbsFileEntry *uvfe);
 DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_FENCE_IBDEV, const char *ibdev, bool lift);
 DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_SAVE_IBDEV, const char *ibdev);
+DECLARE_PLUGIN_HOOK_ARGS(CR_PLUGIN_HOOK__RDMA_DUMP_UOBJ_SRQ, const char *ibdev, uint32_t kernel_driver_id, int lfd,
+			 uint32_t ufile_handle, pid_t pid, const RdmaSrqAttrs *srq_attrs,
+			 ProtobufCBinaryData *plugin_blob);
 
 /*
  * RDMA sharing policy.

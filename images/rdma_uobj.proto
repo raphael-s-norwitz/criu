@@ -74,6 +74,7 @@ enum r3_uobj_type {
 	R3UT_MR				= 2;
 	R3UT_CQ				= 3;
 	R3UT_QP				= 4;
+	R3UT_SRQ			= 5;
 };
 
 /*
@@ -81,14 +82,17 @@ enum r3_uobj_type {
  * uobject to another. The set grows per milestone -- only edges an
  * emitted type actually uses are defined. The rxe MR path needs a
  * single edge (an MR's parent PD); the rxe QP path adds its parent
- * PD plus its two completion queues. Unknown roles are tolerable on
- * decode (skip the edge with a warning) for forward compatibility.
+ * PD plus its two completion queues. A QP on a shared receive queue
+ * adds the SRQ, and an SRQ has its parent PD. Unknown roles are
+ * tolerable on decode (skip the edge with a warning) for forward
+ * compatibility.
  */
 enum r3_xref_role {
 	R3XR_UNKNOWN			= 0;
 	R3XR_PARENT_PD			= 1;
 	R3XR_SEND_CQ			= 2;
 	R3XR_RECV_CQ			= 3;
+	R3XR_SRQ			= 4;
 };
 
 /*
@@ -281,6 +285,33 @@ message rdma_qp_attrs {
 	optional uint32		async_events_reported	= 42;
 };
 
+/*
+ * Shared receive queue state. The parent PD is an R3XR_PARENT_PD xref,
+ * and each QP on the SRQ carries an R3XR_SRQ xref to it. Only basic
+ * SRQs are dumped. The driver's queue (mlx5: the RMP number, the WQE
+ * buffer and doorbell addresses and geometry) is in the plugin_blob.
+ *
+ * Field provenance:
+ *   srq_type      NLDEV fill_res_srq_entry (RES_TYPE), enum ib_srq_type.
+ *   max_wr, max_sge, limit
+ *                 the standard IB_USER_VERBS_CMD_QUERY_SRQ verb, as
+ *                 ibv_query_srq() returns them. limit is 0 once the
+ *                 limit event has fired. A driver whose firmware keeps
+ *                 the armed limit (mlx5) ignores it at restore.
+ *   user_handle ... async_events_reported
+ *                 core CHECKPOINT_QUERY_EVENTS, as for CQs and QPs.
+ *                 Required at restore.
+ */
+message rdma_srq_attrs {
+	optional uint32		srq_type		= 1;
+	optional uint32		max_wr			= 2;
+	optional uint32		max_sge			= 3;
+	optional uint32		limit			= 4;
+	optional uint64		user_handle		= 5;
+	optional uint32		async_file_id		= 6;
+	optional uint32		async_events_reported	= 7;
+};
+
 /* ---------------- top-level per-uobject record ---------------- */
 
 /*
@@ -302,10 +333,10 @@ message rdma_qp_attrs {
  *                 Available from NLDEV for PD (RES_PDN).
  *
  * Payload:
- *   EXACTLY ONE of the per-class sub-messages matches `type`. v0 emits
- *   `pd`, `mr`, `cq`, and `qp`. The remaining per-class fields
- *   (srq/ah/cc/aef) and further xref roles are added in their
- *   milestones at pre-assigned field numbers.
+ *   EXACTLY ONE of the per-class sub-messages matches `type`: `pd`,
+ *   `mr`, `cq`, `qp` or `srq`. The remaining per-class fields
+ *   (ah/cc/aef) and further xref roles are added in their milestones
+ *   at pre-assigned field numbers.
  *
  *   plugin_blob is the per-plugin opaque hw-specific state (FW pdn, FW
  *   mkey, ...). Encoding is plugin-defined; criu core never parses this
@@ -325,7 +356,8 @@ message rdma_uobj_entry {
 	optional rdma_cq_attrs		cq		= 11;
 	optional rdma_qp_attrs		qp		= 12;
 	optional rdma_mr_attrs		mr		= 13;
-	/* 14..17 reserved: srq/ah/cc/aef (follow-on milestones). */
+	optional rdma_srq_attrs		srq		= 14;
+	/* 15..17 reserved: ah/cc/aef (follow-on milestones). */
 
 	/* Typed edges into other uobjects in the same ufile. v0: MR's PD. */
 	repeated rdma_uobj_xref		xref		= 30;
