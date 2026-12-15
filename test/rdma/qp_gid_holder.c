@@ -341,7 +341,7 @@ static int check_comp_events(char *msg, size_t len)
 
 /*
  * "srq": basic SRQs, each with SRQ_POSTED receives (wr_id srq_wr_id(i, k)
- * for the k-th) and one RC QP receiving on it from its own sender:
+ * for the k-th posted) and one RC QP receiving on it from its own sender:
  *   A  limit SRQ_LIMIT armed, 3 receives consumed: armed at the dump;
  *   B  limit armed, 5 consumed: fired, its event read before the dump;
  *   C  never armed, 3 consumed;
@@ -352,13 +352,13 @@ static int check_comp_events(char *msg, size_t len)
 #define SRQ_POSTED	8
 #define SRQ_LIMIT	4
 #define SRQ_SEND_WR_ID	0xffff
-#define SRQ_LATE	100
 
 enum { SRQ_A, SRQ_B, SRQ_C, SRQ_D, SRQ_NEW };
 
 struct srq_pair {
 	struct ibv_srq *srq;
 	struct ibv_qp *rx, *tx;
+	unsigned int posted;	/* receives posted so far */
 	unsigned int next;	/* k of the receive the next SEND consumes */
 };
 
@@ -367,19 +367,26 @@ static int srq_mode;
 
 static uint64_t srq_wr_id(int i, unsigned int k)
 {
-	return (uint64_t)(i + 1) * 1000 + k;
+	return (uint64_t)(i + 1) * 1000000 + k;
 }
 
-static int srq_post(int i, unsigned int k, char *msg, size_t len)
+/* Post @n more receives on SRQ @i. */
+static int srq_post(int i, unsigned int n, char *msg, size_t len)
 {
-	struct ibv_recv_wr wr = { .wr_id = srq_wr_id(i, k) }, *bad;
+	struct ibv_recv_wr wr = {}, *bad;
+	struct srq_pair *p = &srqs[i];
 
-	if (ibv_post_srq_recv(srqs[i].srq, &wr, &bad))
-		return snprintf(msg, len, "FAIL: SRQ %c post_srq_recv %u: %s", 'A' + i, k, strerror(errno)), -1;
+	for (; n; n--, p->posted++) {
+		wr.wr_id = srq_wr_id(i, p->posted);
+		if (ibv_post_srq_recv(p->srq, &wr, &bad))
+			return snprintf(msg, len, "FAIL: SRQ %c post_srq_recv %u: %s", 'A' + i, p->posted,
+					strerror(errno)),
+			       -1;
+	}
 	return 0;
 }
 
-/* Create SRQ @i with receives 0..@posted-1 and its QP pair, connected. */
+/* Create SRQ @i with @posted receives and its QP pair, connected. */
 static int srq_create(int i, unsigned int posted, int sgid_index, char *msg, size_t len)
 {
 	struct ibv_srq_init_attr sia = { .attr = { .max_wr = SRQ_WR, .max_sge = 1 } };
@@ -390,14 +397,12 @@ static int srq_create(int i, unsigned int posted, int sgid_index, char *msg, siz
 		.cap = { .max_send_wr = 8, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 },
 	};
 	struct srq_pair *p = &srqs[i];
-	unsigned int k;
 
 	p->srq = ibv_create_srq(pd, &sia);
 	if (!p->srq)
 		return snprintf(msg, len, "FAIL: SRQ %c create: %s", 'A' + i, strerror(errno)), -1;
-	for (k = 0; k < posted; k++)
-		if (srq_post(i, k, msg, len))
-			return -1;
+	if (srq_post(i, posted, msg, len))
+		return -1;
 	p->tx = ibv_create_qp(pd, &qia);
 	qia.srq = p->srq;
 	p->rx = p->tx ? ibv_create_qp(pd, &qia) : NULL;
@@ -417,7 +422,7 @@ static int srq_arm(int i, unsigned int limit, char *msg, size_t len)
 	return 0;
 }
 
-/* @n SENDs to SRQ @i's QP; each must consume the next receive, or the late one past the posted ones. */
+/* @n SENDs to SRQ @i's QP; each must consume the next receive in posting order. */
 static int srq_send(int i, int n, char *msg, size_t len)
 {
 	struct ibv_send_wr swr = { .wr_id = SRQ_SEND_WR_ID, .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED };
@@ -461,7 +466,7 @@ static int srq_send(int i, int n, char *msg, size_t len)
 				       -1;
 			}
 		}
-		p->next = p->next + 1 == SRQ_POSTED ? SRQ_LATE : p->next + 1;
+		p->next++;
 	}
 	return 0;
 }
@@ -557,7 +562,7 @@ static int srq_check(int sgid_index, char *msg, size_t len)
 		return -1;
 	if (srq_send(SRQ_A, 2, msg, len) || srq_take_limit_event(SRQ_A, "after restore", msg, len))
 		return -1;
-	if (srq_post(SRQ_A, SRQ_LATE, msg, len) || srq_send(SRQ_A, 4, msg, len))
+	if (srq_post(SRQ_A, 1, msg, len) || srq_send(SRQ_A, 4, msg, len))
 		return -1;
 	if (srq_send(SRQ_B, 1, msg, len) || srq_send(SRQ_C, 5, msg, len) || srq_send(SRQ_D, 1, msg, len))
 		return -1;
