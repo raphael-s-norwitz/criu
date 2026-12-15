@@ -239,6 +239,16 @@ static int setup_qps(const char *role, const char *other, int sgid_index, const 
 	return 0;
 }
 
+/* IB_EVENT_DEVICE_SPEED_CHANGE, newer than the verbs.h some hosts have. */
+#define IBV_EVENT_DEVICE_SPEED_CHANGE_LOCAL 20
+
+/* An event from a port going down or up: mlx5 raises a device speed change with each. */
+static bool port_event(enum ibv_event_type t)
+{
+	return t == IBV_EVENT_PORT_ERR || t == IBV_EVENT_PORT_ACTIVE ||
+	       (int)t == IBV_EVENT_DEVICE_SPEED_CHANGE_LOCAL;
+}
+
 static int qp_index(uint32_t qp_num)
 {
 	int i;
@@ -312,7 +322,7 @@ static int rx_drain(char *msg, size_t len)
 		if (ibv_get_async_event(ctx, &e))
 			return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
 		ibv_ack_async_event(&e);
-		if (e.event_type == IBV_EVENT_PORT_ERR || e.event_type == IBV_EVENT_PORT_ACTIVE)
+		if (port_event(e.event_type))
 			continue;
 		if (e.event_type != IBV_EVENT_SRQ_LIMIT_REACHED || e.element.srq != srq)
 			return snprintf(msg, len, "FAIL: async event %s", ibv_event_type_str(e.event_type)), -1;

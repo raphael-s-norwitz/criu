@@ -153,6 +153,19 @@ static bool async_event_ready(int ms)
 	return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
 }
 
+/* IB_EVENT_DEVICE_SPEED_CHANGE, newer than the verbs.h some hosts have. */
+#define IBV_EVENT_DEVICE_SPEED_CHANGE_LOCAL 20
+
+/*
+ * An event from a port going down or up, as a --leave-running dump makes
+ * it: mlx5 raises a device speed change with each.
+ */
+static bool port_event(enum ibv_event_type t)
+{
+	return t == IBV_EVENT_PORT_ERR || t == IBV_EVENT_PORT_ACTIVE ||
+	       (int)t == IBV_EVENT_DEVICE_SPEED_CHANGE_LOCAL;
+}
+
 /*
  * QP @est_rx, left in RTR, receives one zero-length SEND from @est_tx in
  * RTS. The first packet to reach a QP in RTR raises IBV_EVENT_COMM_EST
@@ -225,12 +238,12 @@ static int read_comm_est(char *msg, size_t len)
 				ibv_event_type_str(e.event_type), (void *)e.element.qp,
 				ibv_event_type_str(IBV_EVENT_COMM_EST), (void *)est_rx),
 		       -1;
-	/* A --leave-running dump bounces the port, which queues PORT_ERR and PORT_ACTIVE behind it. */
+	/* A --leave-running dump bounces the port, which queues port events behind it. */
 	while (async_event_ready(0)) {
 		if (ibv_get_async_event(ctx, &e))
 			return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
 		ibv_ack_async_event(&e);
-		if (e.event_type != IBV_EVENT_PORT_ERR && e.event_type != IBV_EVENT_PORT_ACTIVE)
+		if (!port_event(e.event_type))
 			return snprintf(msg, len, "FAIL: a second async event, %s, is queued",
 					ibv_event_type_str(e.event_type)),
 			       -1;
@@ -502,7 +515,7 @@ static int srq_take_limit_event(int i, const char *what, char *msg, size_t len)
 		if (ibv_get_async_event(ctx, &e))
 			return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
 		ibv_ack_async_event(&e);
-		if (e.event_type == IBV_EVENT_PORT_ERR || e.event_type == IBV_EVENT_PORT_ACTIVE)
+		if (port_event(e.event_type))
 			continue;
 		if (e.event_type != IBV_EVENT_SRQ_LIMIT_REACHED || e.element.srq != srqs[i].srq)
 			return snprintf(msg, len, "FAIL: event %s for %p %s, want the limit event of SRQ %c (%p)",
@@ -522,7 +535,7 @@ static int srq_no_event(const char *what, char *msg, size_t len)
 		if (ibv_get_async_event(ctx, &e))
 			return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
 		ibv_ack_async_event(&e);
-		if (e.event_type != IBV_EVENT_PORT_ERR && e.event_type != IBV_EVENT_PORT_ACTIVE)
+		if (!port_event(e.event_type))
 			return snprintf(msg, len, "FAIL: event %s %s", ibv_event_type_str(e.event_type), what), -1;
 	}
 	return 0;
