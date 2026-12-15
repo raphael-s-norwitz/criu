@@ -34,7 +34,12 @@
 # HOLDER_KIND picks the workload, to split image growth by what the restore
 # recreates: qp (default; qp_gid_holder, self-SEND each hop), ctx (bare
 # ucontext; uverbs_ctx_holder, ibv_query_device each hop) or pd (ucontext +
-# PD; HOLDER_PD_MR_PROBES reg/dereg pairs of an MR each hop, default 1).
+# PD; HOLDER_PD_MR_PROBES reg/dereg pairs of an MR each hop, default 1),
+# or srq (qp plus two SRQs, one with its limit armed and one with its limit
+# event queued; every dump must capture them so, the restore must bring
+# them back with the QPs on them, and each hop's check reads both events,
+# requires the receives in posting order and leaves the same state for
+# the next hop, so from hop 2 on every dump is of SRQs restored once more).
 #
 # KRES_LOG=1 adds a kres column: the CQs mlx5_ib itself owns on the restored
 # VF after the holder's check (its UMR CQ, cqe 255, once an MR was
@@ -61,9 +66,9 @@ MLX5_SO="${MLX5_SO:-$PLUGIN_DIR/rdma_mlx5_vfmig_plugin.so}"
 RESTORE_TOOL="${RESTORE_TOOL:-$PLUGIN_DIR/mlx5_vfmig_restore_vf}"
 HOLDER_KIND="${HOLDER_KIND:-qp}"
 case "$HOLDER_KIND" in
-qp) HOLDER="$HERE/qp_gid_holder" ;;
+qp|srq) HOLDER="$HERE/qp_gid_holder" ;;
 ctx|pd) HOLDER="$HERE/uverbs_ctx_holder" ;;
-*) echo "FAIL: HOLDER_KIND must be qp, ctx or pd" >&2; exit 1 ;;
+*) echo "FAIL: HOLDER_KIND must be qp, srq, ctx or pd" >&2; exit 1 ;;
 esac
 
 if [[ -n "${CRIU:-}" ]]; then
@@ -263,6 +268,30 @@ fw_pages_returned() {
 	echo "$v $(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')"
 }
 
+# HOLDER_KIND=srq: dump log $1 has A armed and B with its limit event queued.
+expect_srq_dumped() {
+	local n
+	n="$(grep -acE 'vfmig: dump-srq: ibdev=[^ ]+ handle=[0-9]+ srqn=[0-9]+ ' "$1")"
+	[[ "$n" == 2 ]] || { grep -a 'dump-srq' "$1" >&2; die "hop $hop: plugin dumped $n SRQs, want 2"; }
+	n="$(grep -acE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_queued=0 comp_queued=0$' "$1")"
+	[[ "$n" == 1 ]] || { grep -a 'SRQ handle=.* events' "$1" >&2; die "hop $hop: $n SRQs without a queued event, want 1"; }
+	grep -qaE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_queued=1 comp_queued=0$' "$1" \
+		|| { grep -a 'SRQ handle=.* events' "$1" >&2; die "hop $hop: B's limit event not queued at the dump"; }
+	grep -qaE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+: type 15 ' "$1" \
+		|| { grep -a 'infinibandevent' "$1" >&2; die "hop $hop: dump did not peek B's SRQ_LIMIT_REACHED"; }
+}
+
+# HOLDER_KIND=srq: restore log $1 brought back A armed, B disarmed and both QPs on them.
+expect_srq_restored() {
+	[[ "$(grep -acE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_SRQ\(target_handle=[0-9]+, driver_id=[0-9]+\) ok' "$1")" == 2 ]] \
+		|| { grep -a 'RESTORE_SRQ' "$1" >&2; die "hop $hop: pie did not restore 2 SRQs"; }
+	[[ "$(grep -acE 'uobj DAG: SRQ handle=[0-9]+ queued for pie: .* limit=4 ' "$1")" == 1 &&
+	   "$(grep -acE 'uobj DAG: SRQ handle=[0-9]+ queued for pie: .* limit=0 ' "$1")" == 1 ]] \
+		|| { grep -a 'SRQ handle=.* queued for pie' "$1" >&2; die "hop $hop: want one SRQ restored with limit 4 and one with 0"; }
+	[[ "$(grep -acE 'uobj DAG: QP handle=[0-9]+ queued for pie: .* on an SRQ ' "$1")" == 2 ]] \
+		|| { grep -a 'QP handle=.* queued for pie' "$1" >&2; die "hop $hop: want 2 QPs restored on SRQs"; }
+}
+
 now() { date +%s.%N; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 
@@ -331,6 +360,7 @@ IDX="$(find_gid_index "$CUR_IB")" || die "no RoCEv2 GID for $IP"
 
 case "$HOLDER_KIND" in
 qp)  HOLDER_ARGS="$CUR_IB $STATUS $IDX"; HOLDER_ENV="" ;;
+srq) HOLDER_ARGS="$CUR_IB $STATUS $IDX srq-hops"; HOLDER_ENV="" ;;
 ctx) HOLDER_ARGS="$CUR_IB $STATUS"; HOLDER_ENV="" ;;
 pd)  HOLDER_ARGS="$CUR_IB $STATUS"
      HOLDER_ENV="export HOLDER_ALLOC_PD=1 HOLDER_PD_MR_PROBES=${HOLDER_PD_MR_PROBES:-1};" ;;
@@ -373,6 +403,7 @@ for hop in $(seq 1 "$HOPS"); do
 		mkdir -p "$LRIMG"
 		"$CRIU" dump -t "$HOLDER_PID" -D "$LRIMG" -v4 -o dump.log --shell-job -L "$SANDBOX" --leave-running \
 			>/dev/null 2>&1 || { tail -60 "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running dump failed"; }
+		[[ "$HOLDER_KIND" == srq ]] && expect_srq_dumped "$LRIMG/dump.log"
 		grep -qa ", mlx5e suspended" "$LRIMG/dump.log" || die "hop $hop: --leave-running: mlx5e was not suspended"
 		grep -qa ", mlx5_ib released" "$LRIMG/dump.log" \
 			|| { grep -a 'fenced RoCE RX' "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running: mlx5_ib not released"; }
@@ -399,6 +430,7 @@ for hop in $(seq 1 "$HOPS"); do
 		|| { grep -a 'fenced RoCE RX' "$IMG/dump.log" >&2; die "hop $hop: mlx5_ib did not release its UMR QP and CQ on vf $CUR_VF"; }
 	grep -qaE 'vfmig SAVE: claimed_vfs=1 records_written=1 failed=0' "$IMG/dump.log" \
 		|| die "hop $hop: SAVE did not write the record"
+	[[ "$HOLDER_KIND" == srq ]] && expect_srq_dumped "$IMG/dump.log"
 	BLOB="$(grep -aoE "vfmig: captured pf=$PF vf_id=$CUR_VF .* size=[0-9]+" "$IMG/dump.log" | tail -1 | sed -E 's/.*size=//')"
 	[[ -n "$BLOB" ]] || die "hop $hop: no blob size in dump.log"
 
@@ -433,6 +465,7 @@ for hop in $(seq 1 "$HOPS"); do
 		>/dev/null 2>&1 || { tail -60 "$IMG/restore.log" >&2; die "hop $hop: criu restore onto vf $DST_VF failed"; }
 	t5="$(now)"
 	HOLDER_PID="$(cat "$IMG/restored.pid")"
+	[[ "$HOLDER_KIND" == srq ]] && expect_srq_restored "$IMG/restore.log"
 	TD="$(grep -aoE 'td (adopted|fresh)' "$IMG/restore.log" | head -1 | sed 's/^td //')"
 	[[ -n "$TD" ]] || TD="?"
 	out="$(holder_ask USR1 "$HOLDER_PID")"

@@ -5,7 +5,7 @@
  * Self-loop RC QP holder for run_vfmig_qp_traffic_cr.sh.
  *
  *   qp_gid_holder <ibdev> <status_path> <sgid_index>
- *                 [rnr-held|comm-est|comp-channel|close-async|srq]
+ *                 [rnr-held|comm-est|comp-channel|close-async|srq|srq-hops]
  *
  * Creates a PD, CQ and RC QP, connects the QP to itself through GID
  * <sgid_index> on port 1, and exchanges one zero-length SEND with itself
@@ -24,7 +24,10 @@
  * one.
  * With "close-async" it closes the context's async event file, which the
  * dump must refuse. With "srq" it adds four basic SRQs, each with an RC
- * QP receiving on it, in different limit states (see srq_setup()).
+ * QP receiving on it, in different limit states (see srq_setup()). With
+ * "srq-hops", for run_vfmig_qp_traffic_loop.sh, it adds two, one armed
+ * and one with its limit event queued, and every SIGUSR1 checks them and
+ * leaves them so again (see srq_hops_check()).
  * Writes "READY" once that worked, then waits:
  *
  *   SIGUSR2  write "STATE <n>" (ibv_query_qp), touching nothing else
@@ -34,6 +37,7 @@
  *            with "comp-channel", read the queued CQ event, which must be
  *            the second CQ's and the only one, then exchange a SEND and
  *            wait for the main CQ's event; with "srq", run srq_check();
+ *            with "srq-hops", srq_hops_check(), on every SIGUSR1;
  *            then post the held send's receive and wait for
  *            both, or exchange another zero-length SEND; write "OK" or
  *            "FAIL: ..."
@@ -346,6 +350,8 @@ static int check_comp_events(char *msg, size_t len)
  *   B  limit armed, 5 consumed: fired, its event read before the dump;
  *   C  never armed, 3 consumed;
  *   D  limit armed, 5 consumed: fired, its event left queued.
+ * "srq-hops": A and B only, B with its event left queued like D; every
+ * check verifies them and leaves them so again (see srq_hops_check()).
  */
 #define SRQ_N		4
 #define SRQ_WR		16
@@ -363,7 +369,7 @@ struct srq_pair {
 };
 
 static struct srq_pair srqs[SRQ_N + 1];
-static int srq_mode;
+static int srq_mode, srq_hops;
 
 static uint64_t srq_wr_id(int i, unsigned int k)
 {
@@ -574,6 +580,50 @@ static int srq_check(int sgid_index, char *msg, size_t len)
 	return 0;
 }
 
+/* A armed with 3 consumed; B fired with 5 consumed, its event queued. */
+static int srq_hops_leave(char *msg, size_t len)
+{
+	if (srq_arm(SRQ_A, SRQ_LIMIT, msg, len) || srq_send(SRQ_A, 3, msg, len))
+		return -1;
+	if (srq_arm(SRQ_B, SRQ_LIMIT, msg, len) || srq_send(SRQ_B, 5, msg, len))
+		return -1;
+	if (!async_event_ready(5000))
+		return snprintf(msg, len, "FAIL: no limit event queued for SRQ B"), -1;
+	if (srq_check_limit(SRQ_A, SRQ_LIMIT, "left armed", msg, len) ||
+	    srq_check_limit(SRQ_B, 0, "left fired", msg, len))
+		return -1;
+	return 0;
+}
+
+static int srq_hops_setup(int sgid_index, char *msg, size_t len)
+{
+	if (srq_create(SRQ_A, SRQ_POSTED, sgid_index, msg, len) ||
+	    srq_create(SRQ_B, SRQ_POSTED, sgid_index, msg, len))
+		return -1;
+	return srq_hops_leave(msg, len);
+}
+
+/*
+ * The state srq_hops_leave() left: B's queued event first; A fires on its
+ * 5th receive; no other event. Then refill both to SRQ_POSTED and leave
+ * them so again. The receives keep their posting order across every hop.
+ */
+static int srq_hops_check(char *msg, size_t len)
+{
+	if (srq_check_limit(SRQ_A, SRQ_LIMIT, "after restore", msg, len) ||
+	    srq_check_limit(SRQ_B, 0, "after restore", msg, len))
+		return -1;
+	if (srq_take_limit_event(SRQ_B, "queued before the dump", msg, len))
+		return -1;
+	if (srq_send(SRQ_A, 2, msg, len) || srq_take_limit_event(SRQ_A, "after restore", msg, len))
+		return -1;
+	if (srq_no_event("after the restored SRQs' receives", msg, len))
+		return -1;
+	if (srq_post(SRQ_A, 5, msg, len) || srq_post(SRQ_B, 5, msg, len))
+		return -1;
+	return srq_hops_leave(msg, len);
+}
+
 static void srq_destroy(void)
 {
 	int i;
@@ -616,9 +666,11 @@ int main(int argc, char **argv)
 		close_async = 1;
 	else if (argc == 5 && !strcmp(argv[4], "srq"))
 		srq_mode = 1;
+	else if (argc == 5 && !strcmp(argv[4], "srq-hops"))
+		srq_hops = 1;
 	else if (argc != 4)
 		return fprintf(stderr,
-			       "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est|comp-channel|close-async|srq]\n",
+			       "usage: %s <ibdev> <status> <sgid_index> [rnr-held|comm-est|comp-channel|close-async|srq|srq-hops]\n",
 			       argv[0]),
 		       2;
 	status_path = argv[2];
@@ -669,7 +721,8 @@ int main(int argc, char **argv)
 		status("%s (before dump)", msg);
 		return 2;
 	}
-	if (srq_mode && srq_setup(atoi(argv[3]), msg, sizeof(msg))) {
+	if ((srq_mode && srq_setup(atoi(argv[3]), msg, sizeof(msg))) ||
+	    (srq_hops && srq_hops_setup(atoi(argv[3]), msg, sizeof(msg)))) {
 		fprintf(stderr, "srq: %s\n", msg);
 		status("%s (before dump)", msg);
 		return 2;
@@ -715,6 +768,8 @@ int main(int argc, char **argv)
 			else if (comp_channel && check_comp_events(msg, sizeof(msg)))
 				status("%s", msg);
 			else if (srq_mode && srq_check(atoi(argv[3]), msg, sizeof(msg)))
+				status("%s", msg);
+			else if (srq_hops && srq_hops_check(msg, sizeof(msg)))
 				status("%s", msg);
 			else if (post(true, !rnr_held, msg, sizeof(msg)))
 				status("%s", msg);
