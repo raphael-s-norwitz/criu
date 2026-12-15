@@ -5,7 +5,8 @@
  * uverbs-context capture pass in uverbsfd.c *before* the datapath
  * freeze: for each in-tree ucontext, asks NLDEV to enumerate its
  * uobjects and, per class, issues the live queries the entry needs
- * (core QUERY_MR, the standard QUERY_QP for cap and QUERY_SRQ for sizes,
+ * (core QUERY_MR, the standard QUERY_QP for cap where the plugin does not
+ * supply it, QUERY_SRQ for sizes,
  * core CHECKPOINT_QUERY_EVENTS for CQ, QP and SRQ event state, and the
  * owning plugin's per-object queries). Each built rdma_uobj_entry is packed
  * into an in-memory capture list with its ufile_id deferred.
@@ -29,8 +30,9 @@
  * the owning plugin (RDMA_DUMP_UOBJ_CQ) for its QUERY_CQ. QP mirrors
  * CQ: NLDEV supplies identity + the parent-PD/send-CQ/recv-CQ xrefs,
  * and the owning plugin (RDMA_DUMP_UOBJ_QP) supplies the driver-private
- * wire state + user_handle via QUERY_QP, and the hw-agnostic create-time
- * cap comes from the standard QUERY_QP verb issued in core.
+ * wire state + user_handle via QUERY_QP. The hw-agnostic create-time cap
+ * comes from the plugin when its query sizes the rings (mlx5), else from
+ * the standard QUERY_QP verb issued in core (rxe).
  *
  * Field provenance is documented inline in images/rdma_uobj.proto.
  * Briefly:
@@ -1525,8 +1527,8 @@ static int uobj_srq_cb(const struct rdma_nl_res_entry *e, void *arg)
  * QP callback: join to the owning ufile through the parent pdn (QPs,
  * like MRs, carry no ctxn in NLDEV), and emit one R3UT_QP entry from
  * the hw-agnostic identity NLDEV surfaces (type/state/qpn/psns/port),
- * the create-time cap from the standard QUERY_QP verb (init_attr->cap,
- * sourced in core), plus three typed xrefs: R3XR_PARENT_PD (RES_PDN),
+ * the create-time cap (from the plugin, or else the standard QUERY_QP
+ * verb's init_attr->cap), plus three typed xrefs: R3XR_PARENT_PD (RES_PDN),
  * R3XR_SEND_CQ (RES_SEND_CQN) and R3XR_RECV_CQ (RES_RECV_CQN). The
  * owning plugin then supplies the driver-private per-QP wire state NLDEV
  * can't express (rxe: AV, PSN bases, live cursors, ssn, transport knobs
@@ -1633,30 +1635,7 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 	uobj_qp_set_events(&attrs, &ev);
 	pe.qp = &attrs;
 
-	/*
-	 * Create-time cap (hw-agnostic, core-issued): the standard
-	 * QUERY_QP verb on the holder's dup'd cdev fills init_attr->cap,
-	 * which RESTORE_QP needs to size the recreated QP's rings. NLDEV
-	 * does not surface it and the rxe QUERY_QP blob deliberately omits
-	 * it, so it is sourced here in core rather than in the plugin.
-	 */
-	rc = rdma_send_query_qp(uf->holder_uctx_fd, e->ufile_handle, &qp_resp);
-	if (rc) {
-		pr_err("uobj DAG: QUERY_QP(handle=%u) on ibdev=%s failed: %d (%s)\n", e->ufile_handle, w->ib->ibdev,
-		       rc, strerror(rc < 0 ? -rc : rc));
-		return (w->err = -1);
-	}
 	rdma_qp_cap__init(&cap);
-	cap.has_max_send_wr = true;
-	cap.max_send_wr = qp_resp.max_send_wr;
-	cap.has_max_recv_wr = true;
-	cap.max_recv_wr = qp_resp.max_recv_wr;
-	cap.has_max_send_sge = true;
-	cap.max_send_sge = qp_resp.max_send_sge;
-	cap.has_max_recv_sge = true;
-	cap.max_recv_sge = qp_resp.max_recv_sge;
-	cap.has_max_inline_data = true;
-	cap.max_inline_data = qp_resp.max_inline_data;
 	attrs.cap = &cap;
 
 	/*
@@ -1664,12 +1643,45 @@ static int uobj_qp_cb(const struct rdma_nl_res_entry *e, void *arg)
 	 * holder's dup'd cdev fd, fills the hw-agnostic user_handle in
 	 * @attrs, and mallocs its wire-state schema into @plugin_blob. We
 	 * attach those bytes onto the entry and free them after the write.
+	 * A plugin whose query already sizes the rings fills all of @cap.
 	 */
 	rc = rdma_dispatch_dump_uobj_qp(uf->criu_driver, uf->ibdev, uf->kernel_driver_id, uf->holder_uctx_fd,
 					e->ufile_handle, uf->pid, &attrs, &plugin_blob);
 	if (rc) {
 		pr_err("uobj DAG: per-QP dispatch failed for lqpn=%u on ibdev=%s handle=%u: %d (%s)\n", e->qp.lqpn,
 		       w->ib->ibdev, e->ufile_handle, rc, strerror(rc < 0 ? -rc : rc));
+		free(plugin_blob.data);
+		return (w->err = -1);
+	}
+
+	/*
+	 * Otherwise the create-time cap RESTORE_QP needs to size the
+	 * recreated QP's rings comes from the standard QUERY_QP verb on the
+	 * holder's dup'd cdev (init_attr->cap); NLDEV does not surface it.
+	 */
+	if (!cap.has_max_send_wr && !cap.has_max_recv_wr && !cap.has_max_send_sge && !cap.has_max_recv_sge &&
+	    !cap.has_max_inline_data) {
+		rc = rdma_send_query_qp(uf->holder_uctx_fd, e->ufile_handle, &qp_resp);
+		if (rc) {
+			pr_err("uobj DAG: QUERY_QP(handle=%u) on ibdev=%s failed: %d (%s)\n", e->ufile_handle,
+			       w->ib->ibdev, rc, strerror(rc < 0 ? -rc : rc));
+			free(plugin_blob.data);
+			return (w->err = -1);
+		}
+		cap.has_max_send_wr = true;
+		cap.max_send_wr = qp_resp.max_send_wr;
+		cap.has_max_recv_wr = true;
+		cap.max_recv_wr = qp_resp.max_recv_wr;
+		cap.has_max_send_sge = true;
+		cap.max_send_sge = qp_resp.max_send_sge;
+		cap.has_max_recv_sge = true;
+		cap.max_recv_sge = qp_resp.max_recv_sge;
+		cap.has_max_inline_data = true;
+		cap.max_inline_data = qp_resp.max_inline_data;
+	} else if (!cap.has_max_send_wr || !cap.has_max_recv_wr || !cap.has_max_send_sge || !cap.has_max_recv_sge ||
+		   !cap.has_max_inline_data) {
+		pr_err("uobj DAG: plugin filled only part of the cap for QP lqpn=%u on ibdev=%s handle=%u\n",
+		       e->qp.lqpn, w->ib->ibdev, e->ufile_handle);
 		free(plugin_blob.data);
 		return (w->err = -1);
 	}

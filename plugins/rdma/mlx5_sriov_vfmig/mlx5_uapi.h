@@ -232,6 +232,8 @@ struct mlx5_ib_restore_qp_req_local {
 	uint32_t reserved2;
 } __attribute__((aligned(8)));
 
+#define MLX5_QP_FLAG_SIGNATURE_LOCAL (1u << 0)
+
 /*
  * Local mirror of include/uapi/rdma/mlx5-abi.h's struct
  * mlx5_ib_restore_pd_req: the driver-private UHW payload shared by

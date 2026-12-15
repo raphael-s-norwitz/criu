@@ -190,6 +190,11 @@ enum {
 	 * caller has already stamped the NLDEV-derived qp_attrs
 	 * (type/state/qpn/psns/port) and the plugin must not touch them.
 	 *
+	 * @qp_attrs->cap points at an empty RdmaQpCap. A plugin whose query
+	 * already gives the create-time ring sizes fills all five fields;
+	 * one that leaves them all unset gets the caller's standard
+	 * QUERY_QP instead. Filling only some fails the dump.
+	 *
 	 * Return: 0 on success, negative errno on failure (aborts the
 	 * dump -- a partially captured ufile would not restore).
 	 */

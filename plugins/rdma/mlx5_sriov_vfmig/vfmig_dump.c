@@ -569,10 +569,11 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_srq(const char *ibdev, uint32_t kernel_driv
  * RDMA_DUMP_UOBJ_QP hook. Core's QP walker dispatches this per mlx5 QP
  * with a shared-IDR cdev fd and the QP's ufile handle; QUERY_QP reads the
  * restore payload the destination cannot re-derive. Core has already
- * stamped the NLDEV-/query_qp-derived qp_type / qp_state / qpn / psns /
- * port / cap into @qp_attrs and we must not touch them; the plugin fills
- * only the hw-agnostic create user_handle (the async-event cookie NLDEV
- * omits). The 64-byte mlx5_ib_restore_qp_req (WQ-ring / doorbell source
+ * stamped the NLDEV-derived qp_type / qp_state / qpn / psns / port into
+ * @qp_attrs and we must not touch them; the plugin fills the hw-agnostic
+ * create user_handle (the async-event cookie NLDEV omits) and the
+ * create-time cap, which the blob's WQ sizing already gives, so core
+ * skips its own QUERY_QP. The 64-byte mlx5_ib_restore_qp_req (WQ-ring / doorbell source
  * VAs, FW qpn, WQ sizing) rides in @plugin_blob, byte-equal to what the
  * restore UHW-pack hook re-emits.
  *
@@ -693,6 +694,7 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_drive
 {
 	struct mlx5_ib_restore_qp_req_local blob = {};
 	struct mlx5_ib_restore_qp_req_local *out;
+	RdmaQpCap *cap;
 	uint64_t user_handle = 0;
 	uint32_t create_flags = 0;
 	int rc;
@@ -725,6 +727,25 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_drive
 
 	qp_attrs->has_user_handle = true;
 	qp_attrs->user_handle = user_handle;
+
+	/*
+	 * What the kernel's query_qp reports for a user QP: no SQ sizes or
+	 * inline size, and the RQ sized as set_rq_size() did at create (a
+	 * scatter entry is a 16-byte mlx5_wqe_data_seg, and a signature
+	 * takes one).
+	 */
+	cap = qp_attrs->cap;
+	cap->has_max_send_wr = true;
+	cap->max_send_wr = 0;
+	cap->has_max_send_sge = true;
+	cap->max_send_sge = 0;
+	cap->has_max_inline_data = true;
+	cap->max_inline_data = 0;
+	cap->has_max_recv_wr = true;
+	cap->max_recv_wr = blob.rq_wqe_count;
+	cap->has_max_recv_sge = true;
+	cap->max_recv_sge = blob.rq_wqe_count ?
+		(1u << blob.rq_wqe_shift) / 16 - !!(blob.flags & MLX5_QP_FLAG_SIGNATURE_LOCAL) : 0;
 
 	out = malloc(sizeof(*out));
 	if (!out) {
