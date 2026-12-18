@@ -93,6 +93,15 @@
 #endif
 
 /*
+ * Request flag (u8): QP entries report the state the driver last
+ * recorded, with no device query, and leave out RES_RQPN, RES_SQ_PSN,
+ * RES_RQ_PSN and RES_PATH_MIG_STATE. Older kernels ignore it.
+ */
+#ifndef CONFIG_HAS_RDMA_NLDEV_ATTR_RES_QP_CACHED_STATE
+#define RDMA_NLDEV_ATTR_RES_QP_CACHED_STATE 123
+#endif
+
+/*
  * libnl3's nla_parse stores attribute pointers in a caller-supplied
  * table indexed by nla_type, bounded by the @maxtype argument. We size
  * that argument off RDMA_NLDEV_ATTR_MAX, which on older host headers
@@ -700,13 +709,35 @@ int rdma_nl_for_each_resource(uint32_t dev_index, const char *ibdev, enum rdma_n
 	struct {
 		struct nlattr nla;
 		uint32_t val;
-	} __attribute__((aligned(NLA_ALIGNTO))) req_attr;
+		struct nlattr cached_nla;
+		uint8_t cached;
+		uint8_t pad[NLA_ALIGN(1) - 1];
+	} __attribute__((aligned(NLA_ALIGNTO))) req = {};
+	size_t req_len = offsetof(typeof(req), cached_nla);
+	const char *env;
 	int sk, ret;
 
 	if (!cb || (unsigned)type >= ARRAY_SIZE(res_types))
 		return -EINVAL;
 
 	info = &res_types[type];
+
+	req.nla.nla_type = RDMA_NLDEV_ATTR_DEV_INDEX;
+	req.nla.nla_len = NLA_HDRLEN + sizeof(uint32_t);
+	req.val = dev_index;
+
+	/*
+	 * CRIU_RDMA_NL_QP_CACHED=1: list QPs without a device query each.
+	 * CRIU reads only their state, and a state the device changed on
+	 * its own (to ERR) reads as the last one the driver set.
+	 */
+	env = getenv("CRIU_RDMA_NL_QP_CACHED");
+	if (type == RDMA_NL_RES_QP && env && !strcmp(env, "1")) {
+		req.cached_nla.nla_type = RDMA_NLDEV_ATTR_RES_QP_CACHED_STATE;
+		req.cached_nla.nla_len = NLA_HDRLEN + sizeof(uint8_t);
+		req.cached = 1;
+		req_len = sizeof(req);
+	}
 
 	sk = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_RDMA);
 	if (sk < 0) {
@@ -721,12 +752,7 @@ int rdma_nl_for_each_resource(uint32_t dev_index, const char *ibdev, enum rdma_n
 	rw.ibdev = ibdev;
 	rw.cb_ret = 0;
 
-	req_attr.nla.nla_type = RDMA_NLDEV_ATTR_DEV_INDEX;
-	req_attr.nla.nla_len = NLA_HDRLEN + sizeof(uint32_t);
-	req_attr.val = dev_index;
-
-	ret = rdma_nl_dump(sk, RDMA_NL_GET_TYPE(RDMA_NL_NLDEV, info->cmd), &req_attr, sizeof(req_attr), res_per_msg_cb,
-			   &rw);
+	ret = rdma_nl_dump(sk, RDMA_NL_GET_TYPE(RDMA_NL_NLDEV, info->cmd), &req, req_len, res_per_msg_cb, &rw);
 	close(sk);
 
 	if (ret < 0) {

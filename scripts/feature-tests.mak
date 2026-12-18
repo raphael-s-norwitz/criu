@@ -234,6 +234,16 @@ int main(void)
 }
 endef
 
+define FEATURE_TEST_RDMA_NLDEV_ATTR_RES_QP_CACHED_STATE
+
+#include <rdma/rdma_netlink.h>
+
+int main(void)
+{
+	return (int)RDMA_NLDEV_ATTR_RES_QP_CACHED_STATE;
+}
+endef
+
 define FEATURE_TEST_RXE_ALLOC_UCTX_RESTORE_MODE
 
 #include <rdma/rdma_user_rxe.h>
