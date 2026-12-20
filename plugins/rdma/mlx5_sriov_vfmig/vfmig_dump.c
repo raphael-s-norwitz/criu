@@ -689,6 +689,19 @@ static int vfmig_wait_qp_acked(const char *ibdev, int lfd, uint32_t ufile_handle
 	return 0;
 }
 
+/*
+ * Non-default switches that turn off one piece of the dump-time quiesce
+ * each, to try a migration without it; not the recommended path. A dump
+ * made with any of them can lose messages or leave QPs in ERR on the
+ * destination; each one says which when it fires.
+ */
+static bool vfmig_quiesce_off(const char *name)
+{
+	const char *env = getenv(name);
+
+	return env && !strcmp(env, "1");
+}
+
 int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_driver_id, int lfd, uint32_t ufile_handle,
 					pid_t pid, RdmaQpAttrs *qp_attrs, ProtobufCBinaryData *plugin_blob)
 {
@@ -721,9 +734,20 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_drive
 			"flag-less QPs)\n",
 			ufile_handle, create_flags);
 
-	rc = vfmig_wait_qp_acked(ibdev, lfd, ufile_handle, qp_attrs);
-	if (rc)
-		return rc;
+	if (vfmig_quiesce_off("CRIU_VFMIG_NO_QP_ACK_WAIT")) {
+		static bool warned;
+
+		if (!warned)
+			pr_warn("vfmig: dump-qp: not waiting for any QP's sends to be acknowledged "
+				"(non-default CRIU_VFMIG_NO_QP_ACK_WAIT=1); a send still unacknowledged at SAVE "
+				"is retried on the destination before its buffers are bound, and can leave the QP "
+				"in ERR with no completion\n");
+		warned = true;
+	} else {
+		rc = vfmig_wait_qp_acked(ibdev, lfd, ufile_handle, qp_attrs);
+		if (rc)
+			return rc;
+	}
 
 	qp_attrs->has_user_handle = true;
 	qp_attrs->user_handle = user_handle;
