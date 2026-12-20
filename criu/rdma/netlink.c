@@ -727,12 +727,13 @@ int rdma_nl_for_each_resource(uint32_t dev_index, const char *ibdev, enum rdma_n
 	req.val = dev_index;
 
 	/*
-	 * CRIU_RDMA_NL_QP_CACHED=1: list QPs without a device query each.
-	 * CRIU reads only their state, and a state the device changed on
-	 * its own (to ERR) reads as the last one the driver set.
+	 * List QPs without a device query each; CRIU_RDMA_NL_QP_CACHED=0
+	 * queries as before. CRIU reads only their state, and a state the
+	 * device changed on its own (to ERR) reads as the last one the
+	 * driver set, which is also what the restored driver should hold.
 	 */
 	env = getenv("CRIU_RDMA_NL_QP_CACHED");
-	if (type == RDMA_NL_RES_QP && env && !strcmp(env, "1")) {
+	if (type == RDMA_NL_RES_QP && !(env && !strcmp(env, "0"))) {
 		req.cached_nla.nla_type = RDMA_NLDEV_ATTR_RES_QP_CACHED_STATE;
 		req.cached_nla.nla_len = NLA_HDRLEN + sizeof(uint8_t);
 		req.cached = 1;
