@@ -30,7 +30,8 @@
 #             reports the script's failure, and the tasks keep running
 #             with mlx5e resumed and the fence down.
 #   noeth     CRIU_VFMIG_NO_ETH_SUSPEND=1 criu dump --leave-running: fence
-#             raised without the suspend, lifted, source QP passes traffic.
+#             raised without the mlx5e suspend or the mlx5_ib release,
+#             lifted, source QP passes traffic.
 #   rnrheld   the holder leaves one SEND held by RNR NAKs (no receive
 #             posted). criu dump --leave-running must refuse it, naming
 #             the QP, with no SAVE; the tasks keep running, the held send
@@ -494,9 +495,9 @@ run_mode() {
 	noeth)
 		DUMP_ENV=(CRIU_VFMIG_NO_ETH_SUSPEND=1)
 		dump 0 --leave-running
-		expect_raised ", mlx5e left up \(CRIU_VFMIG_NO_ETH_SUSPEND=1\)"
-		grep -qE "RoCE RX fence up on vf $SRC_VF .*mlx5e suspended" "$W/dmesg.dump" \
-			&& fail "kernel suspended mlx5e despite CRIU_VFMIG_NO_ETH_SUSPEND=1"
+		expect_raised ", mlx5e left up, mlx5_ib kept"
+		grep -qE "RoCE RX fence up on vf $SRC_VF .*(mlx5e suspended|mlx5_ib released)" "$W/dmesg.dump" \
+			&& fail "kernel suspended mlx5e or released mlx5_ib despite CRIU_VFMIG_NO_ETH_SUSPEND=1"
 		expect_saved
 		expect_source_back 0
 		;;

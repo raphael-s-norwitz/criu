@@ -11,15 +11,21 @@
 # on, every dump is of a restored process on a restored VF.
 #
 # Per hop it checks: the fence suspended mlx5e and had mlx5_ib release its
-# UMR QP and CQ, SAVE wrote the record, the
-# IP's GID came back at the same index, the destination replayed
-# frag_buf=0, and the restored QP passed a self-SEND. Every LEAVE_EVERY
-# hops it first does a --leave-running dump of the restored process and
-# requires the still-running QP to pass traffic.
+# UMR QP and CQ (with CRIU_VFMIG_NO_ETH_SUSPEND=1 or CRIU_RDMA_PERF_MAX=1,
+# that it did neither), SAVE wrote the record, the IP's GID came back at
+# the same index, the destination replayed frag_buf=0 (with those knobs,
+# the same frag_buf as hop 1, as mlx5e's buffers stay in the image), and
+# the restored QP passed a self-SEND. Every LEAVE_EVERY hops it first does
+# a --leave-running dump of the restored process and requires the
+# still-running QP to pass traffic.
 #
 # Across the run it checks for leaks and growth:
 #   - the firmware blob size stays within GROWTH_TOL bytes of hop 2's (the
-#     first SAVE of a restored VF);
+#     first SAVE of a restored VF). With CRIU_VFMIG_NO_ETH_SUSPEND=1 or
+#     CRIU_RDMA_PERF_MAX=1 this check is expected to fail: each hop's SAVE
+#     carries mlx5e's firmware state on top of the last, so the blob and
+#     the bound VF's firmware pages grow by about 1MB a hop until the VF
+#     is recycled;
 #   - the PF's fw_pages_vfs (debugfs), the firmware pages it has given its
 #     VFs: right after each hop's source is recycled, with no VF bound
 #     ("idle"), it must settle within FW_PAGES_TOL pages of the count
@@ -88,6 +94,16 @@ VF_A="${VF_A:-0}"
 VF_B="${VF_B:-1}"
 HOPS="${HOPS:-50}"
 LEAVE_EVERY="${LEAVE_EVERY:-5}"
+# What the fence line says, by the plugin's switches this passes on to criu.
+if [[ "${CRIU_VFMIG_NO_ETH_SUSPEND:-}" == 1 || "${CRIU_RDMA_PERF_MAX:-}" == 1 ]]; then
+	FENCE_ETH=", mlx5e left up"
+	FENCE_IB=", mlx5_ib kept"
+	LIFT_ETH=""
+else
+	FENCE_ETH=", mlx5e suspended"
+	FENCE_IB=", mlx5_ib released"
+	LIFT_ETH=", mlx5e resumed"
+fi
 GROWTH_TOL="${GROWTH_TOL:-131072}"
 FW_PAGES_TOL="${FW_PAGES_TOL:-256}"
 STRICT_DMESG="${STRICT_DMESG:-0}"
@@ -385,6 +401,7 @@ printf 'hop\tfrom\tto\tblob_bytes\tfw_pages_idle\tfw_pages_bound\tunexpected_kms
 printf '  %4s %4s %4s %10s %8s %8s %5s %7s %7s %9s %5s %7s %-26s %s\n' hop from to blob fw_idle fw_bound kmsg dump_s load_s restore_s leave td \
 	"replays cmd/fw/eq/frag/db/dma=total" kres
 BLOB_REF=""
+FRAG_REF=""
 PREV_IMG=""
 
 for hop in $(seq 1 "$HOPS"); do
@@ -404,11 +421,12 @@ for hop in $(seq 1 "$HOPS"); do
 		"$CRIU" dump -t "$HOLDER_PID" -D "$LRIMG" -v4 -o dump.log --shell-job -L "$SANDBOX" --leave-running \
 			>/dev/null 2>&1 || { tail -60 "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running dump failed"; }
 		[[ "$HOLDER_KIND" == srq ]] && expect_srq_dumped "$LRIMG/dump.log"
-		grep -qa ", mlx5e suspended" "$LRIMG/dump.log" || die "hop $hop: --leave-running: mlx5e was not suspended"
-		grep -qa ", mlx5_ib released" "$LRIMG/dump.log" \
-			|| { grep -a 'fenced RoCE RX' "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running: mlx5_ib not released"; }
-		grep -qa "mlx5e resumed; the tasks keep running" "$LRIMG/dump.log" \
-			|| die "hop $hop: --leave-running: fence not lifted with mlx5e resumed"
+		grep -qa "$FENCE_ETH" "$LRIMG/dump.log" \
+			|| { grep -a 'fenced RoCE RX' "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running: fence line lacks '$FENCE_ETH'"; }
+		grep -qa "$FENCE_IB" "$LRIMG/dump.log" \
+			|| { grep -a 'fenced RoCE RX' "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running: fence line lacks '$FENCE_IB'"; }
+		grep -qa "lifted RoCE RX fence .*)$LIFT_ETH; the tasks keep running" "$LRIMG/dump.log" \
+			|| { grep -a 'lifted RoCE RX' "$LRIMG/dump.log" >&2; die "hop $hop: --leave-running: fence not lifted${LIFT_ETH:+ with mlx5e resumed}"; }
 		wait_active "$CUR_IB" || die "hop $hop: port not ACTIVE after --leave-running"
 		i="$(find_gid_index "$CUR_IB")" || die "hop $hop: GID lost after --leave-running"
 		[[ "$i" == "$IDX" ]] || die "hop $hop: GID moved to index $i after --leave-running"
@@ -424,10 +442,10 @@ for hop in $(seq 1 "$HOPS"); do
 	"$CRIU" dump -t "$HOLDER_PID" -D "$IMG" -v4 -o dump.log --shell-job -L "$SANDBOX" \
 		>/dev/null 2>&1 || { tail -60 "$IMG/dump.log" >&2; die "hop $hop: criu dump from vf $CUR_VF failed"; }
 	t1="$(now)"
-	grep -qaE "vfmig: fenced RoCE RX pf=$PF vf_id=$CUR_VF .*, mlx5e suspended" "$IMG/dump.log" \
-		|| { grep -a 'fenced RoCE RX' "$IMG/dump.log" >&2; die "hop $hop: mlx5e not suspended on vf $CUR_VF"; }
-	grep -qaE "vfmig: fenced RoCE RX pf=$PF vf_id=$CUR_VF .*, mlx5_ib released" "$IMG/dump.log" \
-		|| { grep -a 'fenced RoCE RX' "$IMG/dump.log" >&2; die "hop $hop: mlx5_ib did not release its UMR QP and CQ on vf $CUR_VF"; }
+	grep -qaE "vfmig: fenced RoCE RX pf=$PF vf_id=$CUR_VF .*$FENCE_ETH" "$IMG/dump.log" \
+		|| { grep -a 'fenced RoCE RX' "$IMG/dump.log" >&2; die "hop $hop: fence line on vf $CUR_VF lacks '$FENCE_ETH'"; }
+	grep -qaE "vfmig: fenced RoCE RX pf=$PF vf_id=$CUR_VF .*$FENCE_IB" "$IMG/dump.log" \
+		|| { grep -a 'fenced RoCE RX' "$IMG/dump.log" >&2; die "hop $hop: fence line on vf $CUR_VF lacks '$FENCE_IB'"; }
 	grep -qaE 'vfmig SAVE: claimed_vfs=1 records_written=1 failed=0' "$IMG/dump.log" \
 		|| die "hop $hop: SAVE did not write the record"
 	[[ "$HOLDER_KIND" == srq ]] && expect_srq_dumped "$IMG/dump.log"
@@ -474,7 +492,14 @@ for hop in $(seq 1 "$HOPS"); do
 	dmesg_since "hop $hop begin" >"$IMG/dmesg.txt"
 	drift="$(grep -E "$DST_BDF.*vf $DST_VF drift detection armed" "$IMG/dmesg.txt" | tail -1)"
 	[[ -n "$drift" ]] || die "hop $hop: no drift-detection line for vf $DST_VF"
-	[[ "$drift" == *" frag_buf=0 "* ]] || die "hop $hop: image carried mlx5e buffers: ${drift#*armed }"
+	FRAG="$(sed -nE 's/.* frag_buf=([0-9]+) .*/\1/p' <<<"$drift")"
+	if [[ -n "$LIFT_ETH" ]]; then
+		[[ "$FRAG" == 0 ]] || die "hop $hop: image carried mlx5e buffers: ${drift#*armed }"
+	elif [[ -z "$FRAG_REF" ]]; then
+		FRAG_REF="$FRAG"
+	else
+		[[ "$FRAG" == "$FRAG_REF" ]] || die "hop $hop: image carried $FRAG mlx5e buffers, hop 1 carried $FRAG_REF"
+	fi
 	REPLAYS="$(sed -nE 's/.*cmd_ring=([0-9]+) fw_page=([0-9]+) eq_buf=([0-9]+) frag_buf=([0-9]+) db_page=([0-9]+) dma_coherent=([0-9]+), total=([0-9]+).*/\1\/\2\/\3\/\4\/\5\/\6=\7/p' <<<"$drift")"
 	unexpected_kmsgs <"$IMG/dmesg.txt" >"$IMG/unexpected_kmsgs.txt"
 	NK="$(wc -l <"$IMG/unexpected_kmsgs.txt")"
@@ -496,7 +521,7 @@ for hop in $(seq 1 "$HOPS"); do
 	if [[ "$hop" -eq 2 ]]; then
 		BLOB_REF="$BLOB"
 	elif [[ -n "$BLOB_REF" && $((BLOB - BLOB_REF)) -gt "$GROWTH_TOL" ]]; then
-		die "hop $hop: firmware blob grew to $BLOB bytes, $((BLOB - BLOB_REF)) over hop 2 (tolerance $GROWTH_TOL)"
+		die "hop $hop: firmware blob grew to $BLOB bytes, $((BLOB - BLOB_REF)) over hop 2 (tolerance $GROWTH_TOL)${LIFT_ETH:-; expected with mlx5e left up}"
 	fi
 	[[ -n "$PREV_IMG" ]] && rm -rf "$PREV_IMG"
 	PREV_IMG="$IMG"
