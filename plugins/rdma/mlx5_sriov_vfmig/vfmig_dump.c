@@ -689,17 +689,28 @@ static int vfmig_wait_qp_acked(const char *ibdev, int lfd, uint32_t ufile_handle
 	return 0;
 }
 
-/*
- * Non-default switches that turn off one piece of the dump-time quiesce
- * each, to try a migration without it; not the recommended path. A dump
- * made with any of them can lose messages or leave QPs in ERR on the
- * destination; each one says which when it fires.
- */
-static bool vfmig_quiesce_off(const char *name)
+static bool vfmig_env_set(const char *name)
 {
 	const char *env = getenv(name);
 
 	return env && !strcmp(env, "1");
+}
+
+/*
+ * Non-default switches that each turn off one piece of the dump, to trade
+ * it for time; not the recommended path. Each says what it costs when it
+ * fires. None turns off the RoCE RX fence: without it the destination
+ * takes RoCE RX before its buffers are bound and acknowledged messages are
+ * lost.
+ *
+ *   CRIU_VFMIG_NO_QP_ACK_WAIT=1  no wait for each RC QP's sends to be
+ *                                acknowledged
+ *   CRIU_VFMIG_NO_ETH_SUSPEND=1  the fence leaves mlx5e up and mlx5_ib's
+ *                                objects in place, so SAVE carries them
+ */
+static bool vfmig_no_eth_suspend(void)
+{
+	return vfmig_env_set("CRIU_VFMIG_NO_ETH_SUSPEND");
 }
 
 int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_driver_id, int lfd, uint32_t ufile_handle,
@@ -734,7 +745,7 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_drive
 			"flag-less QPs)\n",
 			ufile_handle, create_flags);
 
-	if (vfmig_quiesce_off("CRIU_VFMIG_NO_QP_ACK_WAIT")) {
+	if (vfmig_env_set("CRIU_VFMIG_NO_QP_ACK_WAIT")) {
 		static bool warned;
 
 		if (!warned)
@@ -1016,8 +1027,15 @@ static void vfmig_wait_port_active(const char *ibdev)
  * The raise also suspends the VF's mlx5e (F_ETH_SUSPEND), so the firmware
  * objects it owns are gone before SAVE and are not carried to the
  * destination. Its netdev stays registered, keeping the addresses and RoCE
- * GIDs the dumpee's QPs use. CRIU_VFMIG_NO_ETH_SUSPEND=1 leaves mlx5e up;
- * a kernel without the flag gets the fence alone, with a warning.
+ * GIDs the dumpee's QPs use. A kernel without the flag gets the fence
+ * alone, with a warning. CRIU_VFMIG_NO_ETH_SUSPEND=1 raises the fence
+ * alone, with neither this nor the mlx5_ib release below.
+ *
+ * TODO: the mlx5e suspend is most of the raise's time; a kernel that kept
+ * mlx5e's objects out of SAVE without tearing mlx5e down would make it
+ * cheap. A fence installed by LOAD on the destination, and a source VF
+ * left suspended after SAVE when its tasks are killed, would also free the
+ * source from fencing at all.
  *
  * It also has mlx5_ib release its cached mkeys and UMR QP and CQ
  * (F_IB_RELEASE), which the first MR registration creates and which the
@@ -1041,7 +1059,7 @@ int rdma_mlx5_vfmig_plugin_fence_ibdev(const char *ibdev, bool lift)
 {
 	struct vfmig_claimed_vf *c;
 	struct vfmig_rendezvous rz;
-	const char *env, *eth = NULL, *ib = NULL;
+	const char *eth = NULL, *ib = NULL;
 	uint8_t vf_uuid[16];
 	uint32_t flags;
 	int mode, r;
@@ -1086,17 +1104,19 @@ int rdma_mlx5_vfmig_plugin_fence_ibdev(const char *ibdev, bool lift)
 		return -1;
 	}
 
-	env = getenv("CRIU_VFMIG_NO_ETH_SUSPEND");
-	if (env && !strcmp(env, "1")) {
+	if (vfmig_no_eth_suspend()) {
+		pr_warn("vfmig: pf=%s vf_id=%u (%s): fencing RoCE RX alone, mlx5e left up and mlx5_ib's objects "
+			"kept (non-default CRIU_VFMIG_NO_ETH_SUSPEND=1); SAVE carries their "
+			"firmware objects, and the image grows with each hop\n",
+			c->pf_bdf, c->vf_id, ibdev);
 		flags = 0;
-		eth = ", mlx5e left up (CRIU_VFMIG_NO_ETH_SUSPEND=1)";
-	} else {
+		eth = ", mlx5e left up";
+		ib = ", mlx5_ib kept";
+	} else if (vfmig_ib_release_unsupported) {
 		flags = MLX5_VFMIG_RX_FENCE_F_ETH_SUSPEND;
-	}
-	if (vfmig_ib_release_unsupported) {
 		ib = ", mlx5_ib kept (kernel lacks F_IB_RELEASE)";
 	} else {
-		flags |= MLX5_VFMIG_RX_FENCE_F_IB_RELEASE;
+		flags = MLX5_VFMIG_RX_FENCE_F_ETH_SUSPEND | MLX5_VFMIG_RX_FENCE_F_IB_RELEASE;
 	}
 	r = vfmig_dp_rx_fence(c->pf_bdf, c->vf_id, MLX5_VFMIG_RX_FENCE_RAISE, &flags, &c->fence);
 	if (r == -EINVAL && (flags & MLX5_VFMIG_RX_FENCE_F_IB_RELEASE)) {
