@@ -707,10 +707,16 @@ static bool vfmig_env_set(const char *name)
  *                                acknowledged
  *   CRIU_VFMIG_NO_ETH_SUSPEND=1  the fence leaves mlx5e up and mlx5_ib's
  *                                objects in place, so SAVE carries them
+ *   CRIU_RDMA_PERF_MAX=1         both of the above
  */
+static bool vfmig_no_ack_wait(void)
+{
+	return vfmig_env_set("CRIU_VFMIG_NO_QP_ACK_WAIT") || vfmig_env_set("CRIU_RDMA_PERF_MAX");
+}
+
 static bool vfmig_no_eth_suspend(void)
 {
-	return vfmig_env_set("CRIU_VFMIG_NO_ETH_SUSPEND");
+	return vfmig_env_set("CRIU_VFMIG_NO_ETH_SUSPEND") || vfmig_env_set("CRIU_RDMA_PERF_MAX");
 }
 
 int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_driver_id, int lfd, uint32_t ufile_handle,
@@ -745,12 +751,13 @@ int rdma_mlx5_vfmig_plugin_dump_uobj_qp(const char *ibdev, uint32_t kernel_drive
 			"flag-less QPs)\n",
 			ufile_handle, create_flags);
 
-	if (vfmig_env_set("CRIU_VFMIG_NO_QP_ACK_WAIT")) {
+	if (vfmig_no_ack_wait()) {
 		static bool warned;
 
 		if (!warned)
 			pr_warn("vfmig: dump-qp: not waiting for any QP's sends to be acknowledged "
-				"(non-default CRIU_VFMIG_NO_QP_ACK_WAIT=1); a send still unacknowledged at SAVE "
+				"(non-default CRIU_VFMIG_NO_QP_ACK_WAIT or CRIU_RDMA_PERF_MAX); "
+				"a send still unacknowledged at SAVE "
 				"is retried on the destination before its buffers are bound, and can leave the QP "
 				"in ERR with no completion\n");
 		warned = true;
@@ -1028,8 +1035,9 @@ static void vfmig_wait_port_active(const char *ibdev)
  * objects it owns are gone before SAVE and are not carried to the
  * destination. Its netdev stays registered, keeping the addresses and RoCE
  * GIDs the dumpee's QPs use. A kernel without the flag gets the fence
- * alone, with a warning. CRIU_VFMIG_NO_ETH_SUSPEND=1 raises the fence
- * alone, with neither this nor the mlx5_ib release below.
+ * alone, with a warning. CRIU_VFMIG_NO_ETH_SUSPEND=1 (or
+ * CRIU_RDMA_PERF_MAX=1) raises the fence alone, with neither this nor the
+ * mlx5_ib release below.
  *
  * TODO: the mlx5e suspend is most of the raise's time; a kernel that kept
  * mlx5e's objects out of SAVE without tearing mlx5e down would make it
@@ -1106,7 +1114,7 @@ int rdma_mlx5_vfmig_plugin_fence_ibdev(const char *ibdev, bool lift)
 
 	if (vfmig_no_eth_suspend()) {
 		pr_warn("vfmig: pf=%s vf_id=%u (%s): fencing RoCE RX alone, mlx5e left up and mlx5_ib's objects "
-			"kept (non-default CRIU_VFMIG_NO_ETH_SUSPEND=1); SAVE carries their "
+			"kept (non-default CRIU_VFMIG_NO_ETH_SUSPEND or CRIU_RDMA_PERF_MAX); SAVE carries their "
 			"firmware objects, and the image grows with each hop\n",
 			c->pf_bdf, c->vf_id, ibdev);
 		flags = 0;
