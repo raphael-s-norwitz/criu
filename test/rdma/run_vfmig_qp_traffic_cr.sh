@@ -401,7 +401,10 @@ expect_source_back() {
 
 # The dump peeked a COMM_EST (4) for a QP first. A --leave-running dump
 # bounces the port, so a later dump also finds PORT_ERR (10) and
-# PORT_ACTIVE (9) behind it, and nothing else. Sets QUEUED to the count.
+# PORT_ACTIVE (9) behind it. mlx5_ib reports every firmware port change as
+# a DEVICE_SPEED_CHANGE (20) too, so one can follow whenever the VF's port
+# changed after the holder opened the device. Nothing else may appear.
+# Sets QUEUED to the count.
 expect_queued_comm_est() {
 	local other
 	QUEUED="$(grep -acE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+:' "$IMG/dump.log")"
@@ -409,7 +412,8 @@ expect_queued_comm_est() {
 		"$IMG/dump.log" \
 		|| { grep -a 'infinibandevent' "$IMG/dump.log" >&2; fail "dump did not peek a queued COMM_EST first"; }
 	other="$(grep -aE 'infinibandevent id 0x[0-9a-f]+: queued event [1-9][0-9]*:' "$IMG/dump.log" \
-		| grep -avE ': type (9|10) element 0x[0-9a-f]+ object type 0 handle 0$')"
+		| grep -avE ': type (9|10) element 0x[0-9a-f]+ object type 0 handle 0$' \
+		| grep -avE ': type 20 element 0 object type 0 handle 0$')"
 	[[ -z "$other" ]] || { echo "$other" >&2; fail "dump peeked a queued event other than COMM_EST and port events"; }
 	note "dump peeked $QUEUED event(s): $(grep -aoE 'queued event [0-9]+: type [0-9]+' "$IMG/dump.log" | sed 's/queued event //' | paste -sd, -)"
 }
