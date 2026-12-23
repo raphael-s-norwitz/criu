@@ -38,10 +38,21 @@
  *     stops it for good once the sends in flight completed, and writes
  *     "DONE <n> per_qp=<n0>,<n1>,..."; a failed send writes "FAIL: ...".
  *     SIGTERM exits.
+ *
+ * With SRQ_PEER_OP=write, the sender does plain RDMA WRITEs instead, which
+ * the receiver gets no completion for: the receiver has no SRQ, and
+ * registers WR_SLOTS 8-byte slots per QP for remote write, its address
+ * and rkey in <dir>/rx.mr. The sender's k-th write on QP q puts
+ * wr_value(q, k) in that QP's k-th slot, paced and retried as above. The
+ * drain checks that each QP's slots hold wr_value(q, 0), wr_value(q, 1),
+ * ... with nothing after the first empty one, no fewer than at the last
+ * drain, that the CQ is empty and that only port events came; it reports
+ * the slots filled as received, and limit_events=0.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -61,6 +72,7 @@
 #define RX_CQE		1024
 #define TX_CQE		64
 #define TX_PACE_MS	20
+#define WR_SLOTS	16384
 
 static struct ibv_context *ctx;
 static struct ibv_pd *pd;
@@ -71,6 +83,18 @@ static int nqps;
 static unsigned long per_qp[MAX_QPS];	/* rx: received, tx: sent, per QP */
 static const char *status_path;
 static volatile sig_atomic_t usr1, terminate;
+
+/* SRQ_PEER_OP=write: the slots (rx) or the per-QP source words (tx), and the receiver's. */
+static bool op_write;
+static uint64_t *wr_buf;
+static struct ibv_mr *wr_mr;
+static uint64_t wr_raddr;
+static uint32_t wr_rkey;
+
+static uint64_t wr_value(int q, unsigned long k)
+{
+	return 0x5752000000000000ULL | (uint64_t)q << 32 | k;
+}
 
 static void status(const char *fmt, ...)
 {
@@ -166,7 +190,46 @@ static int read_qpns(const char *dir, const char *role, uint32_t *qpn)
 	return -1;
 }
 
-static int connect_qp(struct ibv_qp *qp, uint32_t dest, int sgid_index, const char *peer_ip, int timeout)
+/* rx, write mode: the slots' address and rkey into <dir>/rx.mr. */
+static int write_mr(const char *dir)
+{
+	char path[4096], tmp[4096];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/rx.mr", dir);
+	snprintf(tmp, sizeof(tmp), "%s/rx.mr.tmp", dir);
+	f = fopen(tmp, "w");
+	if (!f)
+		return -1;
+	fprintf(f, "%" PRIu64 " %u\n", (uint64_t)(uintptr_t)wr_buf, wr_mr->rkey);
+	if (fclose(f))
+		return -1;
+	return rename(tmp, path);
+}
+
+/* tx, write mode: the receiver's slots, waiting up to 30 s for them. */
+static int read_mr(const char *dir)
+{
+	char path[4096];
+	FILE *f;
+	int i, k;
+
+	snprintf(path, sizeof(path), "%s/rx.mr", dir);
+	for (i = 0; i < 300; i++) {
+		f = fopen(path, "r");
+		if (f) {
+			k = fscanf(f, "%" SCNu64 " %u", &wr_raddr, &wr_rkey);
+			fclose(f);
+			if (k == 2)
+				return 0;
+		}
+		sleep_ms(100);
+	}
+	return -1;
+}
+
+static int connect_qp(struct ibv_qp *qp, uint32_t dest, int sgid_index, const char *peer_ip, int timeout,
+		      int access)
 {
 	struct ibv_qp_attr a;
 	struct in_addr in;
@@ -177,7 +240,7 @@ static int connect_qp(struct ibv_qp *qp, uint32_t dest, int sgid_index, const ch
 	memset(&a, 0, sizeof(a));
 	a.qp_state = IBV_QPS_INIT;
 	a.port_num = 1;
-	a.qp_access_flags = IBV_ACCESS_LOCAL_WRITE;
+	a.qp_access_flags = access;
 	if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
 		return fprintf(stderr, "INIT: %s\n", strerror(errno)), -1;
 
@@ -214,7 +277,7 @@ static int connect_qp(struct ibv_qp *qp, uint32_t dest, int sgid_index, const ch
 
 /* Create the QPs (on the SRQ, if any), swap QPNs through @dir, connect. */
 static int setup_qps(const char *role, const char *other, int sgid_index, const char *peer_ip,
-		     const char *dir, int timeout)
+		     const char *dir, int timeout, int access)
 {
 	struct ibv_qp_init_attr qia = {
 		.send_cq = cq,
@@ -234,7 +297,7 @@ static int setup_qps(const char *role, const char *other, int sgid_index, const 
 	if (write_qpns(dir, role) || read_qpns(dir, other, dest))
 		return fprintf(stderr, "qpn exchange in %s failed\n", dir), -1;
 	for (i = 0; i < nqps; i++)
-		if (connect_qp(qps[i], dest[i], sgid_index, peer_ip, timeout))
+		if (connect_qp(qps[i], dest[i], sgid_index, peer_ip, timeout, access))
 			return -1;
 	return 0;
 }
@@ -335,12 +398,78 @@ static int rx_drain(char *msg, size_t len)
 	return 0;
 }
 
+/*
+ * Write mode. Each QP's writes land in order, the next posted only once
+ * the last completed, so the last filled slot is found first: every slot
+ * before it was filled before it, and must read filled.
+ */
+static int rx_drain_writes(char *msg, size_t len)
+{
+	struct pollfd p = { .fd = ctx->async_fd, .events = POLLIN };
+	struct ibv_async_event e;
+	struct ibv_wc wc;
+	volatile uint64_t *s;
+	unsigned long k, n;
+	int q, r;
+
+	r = ibv_poll_cq(cq, 1, &wc);
+	if (r)
+		return snprintf(msg, len, "FAIL: completion on the receiver: r=%d status %s opcode %d qpn 0x%x", r,
+				r > 0 ? ibv_wc_status_str(wc.status) : "-", r > 0 ? (int)wc.opcode : -1,
+				r > 0 ? wc.qp_num : 0),
+		       -1;
+	while (poll(&p, 1, 0) == 1 && (p.revents & POLLIN)) {
+		if (ibv_get_async_event(ctx, &e))
+			return snprintf(msg, len, "FAIL: ibv_get_async_event: %s", strerror(errno)), -1;
+		ibv_ack_async_event(&e);
+		if (!port_event(e.event_type))
+			return snprintf(msg, len, "FAIL: async event %s", ibv_event_type_str(e.event_type)), -1;
+	}
+
+	rx_done = 0;
+	for (q = 0; q < nqps; q++) {
+		s = wr_buf + (size_t)q * WR_SLOTS;
+		for (n = WR_SLOTS; n && !s[n - 1]; n--)
+			;
+		for (k = 0; k < n; k++)
+			if (s[k] != wr_value(q, k))
+				return snprintf(msg, len, "FAIL: QP %d slot %lu: 0x%" PRIx64 ", want 0x%" PRIx64
+						" (last filled %lu)", q, k, (uint64_t)s[k], wr_value(q, k), n - 1),
+				       -1;
+		if (n < per_qp[q])
+			return snprintf(msg, len, "FAIL: QP %d: %lu slots filled, %lu at the last drain", q, n,
+					per_qp[q]),
+			       -1;
+		per_qp[q] = n;
+		rx_done += n;
+	}
+	return 0;
+}
+
+static int rx_setup_writes(int sgid_index, const char *peer_ip, const char *dir)
+{
+	size_t len = (size_t)nqps * WR_SLOTS * sizeof(*wr_buf);
+
+	if (posix_memalign((void **)&wr_buf, 4096, len))
+		return fprintf(stderr, "out of memory\n"), -1;
+	memset(wr_buf, 0, len);
+	wr_mr = ibv_reg_mr(pd, wr_buf, len, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+	if (!wr_mr)
+		return fprintf(stderr, "reg_mr: %s\n", strerror(errno)), -1;
+	if (write_mr(dir))
+		return fprintf(stderr, "writing %s/rx.mr failed\n", dir), -1;
+	return setup_qps("rx", "tx", sgid_index, peer_ip, dir, 14,
+			 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+}
+
 static int rx_setup(int sgid_index, const char *peer_ip, const char *dir)
 {
 	struct ibv_srq_init_attr sia = { .attr = { .max_wr = RX_SRQ_WR, .max_sge = 1 } };
 	struct ibv_srq_attr la = { .srq_limit = RX_LIMIT };
 	char msg[160];
 
+	if (op_write)
+		return rx_setup_writes(sgid_index, peer_ip, dir);
 	srq = ibv_create_srq(pd, &sia);
 	if (!srq)
 		return fprintf(stderr, "create_srq: %s\n", strerror(errno)), -1;
@@ -348,26 +477,42 @@ static int rx_setup(int sgid_index, const char *peer_ip, const char *dir)
 		return fprintf(stderr, "%s\n", msg), -1;
 	if (ibv_modify_srq(srq, &la, IBV_SRQ_LIMIT))
 		return fprintf(stderr, "arm srq limit: %s\n", strerror(errno)), -1;
-	return setup_qps("rx", "tx", sgid_index, peer_ip, dir, 14);
+	return setup_qps("rx", "tx", sgid_index, peer_ip, dir, 14, IBV_ACCESS_LOCAL_WRITE);
 }
 
 static int tx_setup(int sgid_index, const char *peer_ip, const char *dir)
 {
 	const char *t = getenv("TX_TIMEOUT");
 
-	return setup_qps("tx", "rx", sgid_index, peer_ip, dir, t ? atoi(t) : 21);
+	if (op_write) {
+		wr_buf = calloc(nqps, sizeof(*wr_buf));
+		wr_mr = wr_buf ? ibv_reg_mr(pd, wr_buf, nqps * sizeof(*wr_buf), IBV_ACCESS_LOCAL_WRITE) : NULL;
+		if (!wr_mr)
+			return fprintf(stderr, "tx buffer/reg_mr: %s\n", strerror(errno)), -1;
+		if (read_mr(dir))
+			return fprintf(stderr, "no %s/rx.mr from the receiver\n", dir), -1;
+	}
+	return setup_qps("tx", "rx", sgid_index, peer_ip, dir, t ? atoi(t) : 21, IBV_ACCESS_LOCAL_WRITE);
 }
 
-/* Send until the second SIGUSR1; at most one SEND in flight per QP. */
+/* Send until the second SIGUSR1; at most one SEND (or WRITE) in flight per QP. */
 static void tx_run(void)
 {
 	struct ibv_send_wr swr = { .opcode = IBV_WR_SEND_WITH_IMM, .send_flags = IBV_SEND_SIGNALED }, *bad;
+	struct ibv_sge sge = { .length = sizeof(*wr_buf) };
 	bool busy[MAX_QPS] = {}, stopping = false;
 	unsigned long sent = 0;
 	double next = now();
 	struct ibv_wc wc[16];
 	int r, i, q, rr = 0, inflight = 0;
 
+	if (op_write) {
+		swr.opcode = IBV_WR_RDMA_WRITE;
+		swr.sg_list = &sge;
+		swr.num_sge = 1;
+		swr.wr.rdma.rkey = wr_rkey;
+		sge.lkey = wr_mr->lkey;
+	}
 	status("SENT 0");
 	while (!terminate) {
 		if (usr1) {
@@ -403,7 +548,18 @@ static void tx_run(void)
 			if (i < nqps) {
 				q = (rr + i) % nqps;
 				swr.wr_id = (uint64_t)q << 32 | per_qp[q];
-				swr.imm_data = htonl(per_qp[q]);
+				if (op_write) {
+					if (per_qp[q] >= WR_SLOTS) {
+						status("FAIL: QP %d: out of the receiver's %d slots", q, WR_SLOTS);
+						return;
+					}
+					wr_buf[q] = wr_value(q, per_qp[q]);
+					sge.addr = (uintptr_t)&wr_buf[q];
+					swr.wr.rdma.remote_addr =
+						wr_raddr + ((uint64_t)q * WR_SLOTS + per_qp[q]) * sizeof(*wr_buf);
+				} else {
+					swr.imm_data = htonl(per_qp[q]);
+				}
 				if (ibv_post_send(qps[q], &swr, &bad)) {
 					status("FAIL: QP %d post_send %lu: %s", q, per_qp[q], strerror(errno));
 					return;
@@ -423,7 +579,7 @@ static void tx_run(void)
 int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = on_sig };
-	const char *nq = getenv("SRQ_PEER_QPS");
+	const char *nq = getenv("SRQ_PEER_QPS"), *op = getenv("SRQ_PEER_OP");
 	struct ibv_device **list;
 	sigset_t block, wait;
 	char msg[160];
@@ -438,6 +594,9 @@ int main(int argc, char **argv)
 	nqps = nq ? atoi(nq) : 4;
 	if (nqps < 1 || nqps > MAX_QPS)
 		return fprintf(stderr, "SRQ_PEER_QPS must be 1..%d\n", MAX_QPS), 2;
+	if (op && strcmp(op, "send") && strcmp(op, "write"))
+		return fprintf(stderr, "SRQ_PEER_OP must be send or write\n"), 2;
+	op_write = op && !strcmp(op, "write");
 
 	list = ibv_get_device_list(&n);
 	for (i = 0; list && i < n; i++)
@@ -482,7 +641,7 @@ int main(int argc, char **argv)
 					tx_run();
 					sigprocmask(SIG_BLOCK, &block, NULL);
 				}
-			} else if (rx_drain(msg, sizeof(msg))) {
+			} else if (op_write ? rx_drain_writes(msg, sizeof(msg)) : rx_drain(msg, sizeof(msg))) {
 				status("%s", msg);
 			} else {
 				status("OK received=%lu limit_events=%lu per_qp=%s", rx_done, rx_limit_events,
@@ -496,10 +655,13 @@ int main(int argc, char **argv)
 		ibv_destroy_qp(qps[i]);
 	if (srq)
 		ibv_destroy_srq(srq);
+	if (wr_mr)
+		ibv_dereg_mr(wr_mr);
 	ibv_destroy_cq(cq);
 	ibv_dealloc_pd(pd);
 	ibv_close_device(ctx);
 	free(rx_consumed);
+	free(wr_buf);
 	status("EXITED");
 	return 0;
 }

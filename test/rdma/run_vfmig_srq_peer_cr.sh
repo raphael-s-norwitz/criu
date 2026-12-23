@@ -28,6 +28,14 @@
 # At the end the sender stops and the receiver must have received exactly
 # what it sent on each QP, with HOPS + 1 limit events.
 #
+# OP=write runs the same with plain RDMA WRITEs (srq_peer.c, SRQ_PEER_OP):
+# the receiver has no SRQ, and registers slots the sender writes each
+# QP's k-th write into. A hop then checks that the dump captured no SRQ,
+# and that the restore restored the slots' MR and all QPS QPs; the drain
+# checks each QP's slots hold its writes in order with no gap and none
+# lost since the last drain, and reports no limit events. At the end
+# every write the sender completed must be in its slot.
+#
 # The sender sends an unanswered send again up to 7 times, each after an
 # ack timeout of 4.096 us << PEER_TIMEOUT (default 21, about 8.6 s), so a
 # hop from the fence to the restored QP must take under about a minute.
@@ -45,6 +53,7 @@
 #   sudo env PF=0000:08:00.0 VFMIG_TOOL=/path/to/mlx5_vfmig VFMIG_CR_HW=1 \
 #       test/rdma/run_vfmig_srq_peer_cr.sh
 #   sudo env ... HOPS=5 QPS=8 test/rdma/run_vfmig_srq_peer_cr.sh
+#   sudo env ... OP=write test/rdma/run_vfmig_srq_peer_cr.sh
 #
 # The work dir is kept on failure (KEEP=1 keeps it always). Exits 0 on PASS
 # (or a clean skip), non-zero on FAIL.
@@ -78,6 +87,7 @@ PEER_VF="${PEER_VF:-2}"
 HOPS="${HOPS:-2}"
 PEER_TIMEOUT="${PEER_TIMEOUT:-21}"
 QPS="${QPS:-4}"
+OP="${OP:-send}"
 IP="${IP:-192.168.250.10}"
 MAC="${MAC:-02:00:00:fa:00:10}"
 PEER_IP="${PEER_IP:-192.168.250.20}"
@@ -241,7 +251,7 @@ holder_ask() {
 start_peer() {
 	local role="$1" ib="$2" idx="$3" peer_ip="$4" st="$5" pid
 	systemd-run --scope --quiet --unit="vfmig-srqpeer-$$-$role" \
-		bash -c "exec </dev/null >'$WORKDIR/$role.log' 2>&1; export TX_TIMEOUT=$PEER_TIMEOUT SRQ_PEER_QPS=$QPS; exec '$PEER' $role '$ib' '$st' '$idx' '$peer_ip' '$WORKDIR'" &
+		bash -c "exec </dev/null >'$WORKDIR/$role.log' 2>&1; export TX_TIMEOUT=$PEER_TIMEOUT SRQ_PEER_QPS=$QPS SRQ_PEER_OP=$OP; exec '$PEER' $role '$ib' '$st' '$idx' '$peer_ip' '$WORKDIR'" &
 	disown "$!" 2>/dev/null || true
 	for _ in $(seq 1 50); do
 		pid="$(pgrep -fx "$PEER $role $ib $st $idx $peer_ip $WORKDIR" | head -1)"
@@ -326,10 +336,11 @@ PF_NET="$(ls "$PF_DEV/net" 2>/dev/null | head -1)"
 [[ -n "$PF_NET" ]] || need_hw "PF $PF has no netdev (needed to set the VF admin MACs)"
 [[ "$HOPS" =~ ^[1-9][0-9]*$ ]] || die "HOPS must be a positive integer"
 [[ "$QPS" =~ ^[1-9][0-9]*$ && "$QPS" -le 16 ]] || die "QPS must be 1..16"
+[[ "$OP" == send || "$OP" == write ]] || die "OP must be send or write"
 [[ "$SRC_VF" != "$DST_VF" && "$PEER_VF" != "$SRC_VF" && "$PEER_VF" != "$DST_VF" ]] \
 	|| die "SRC_VF, DST_VF and PEER_VF must differ"
 
-note "PF=$PF ($PF_NET) SRC_VF=$SRC_VF DST_VF=$DST_VF PEER_VF=$PEER_VF numvfs=$NUMVFS hops=$HOPS qps=$QPS"
+note "PF=$PF ($PF_NET) SRC_VF=$SRC_VF DST_VF=$DST_VF PEER_VF=$PEER_VF numvfs=$NUMVFS hops=$HOPS qps=$QPS op=$OP"
 note "receiver $IP ($MAC), sender $PEER_IP ($PEER_MAC), sender ack timeout exponent $PEER_TIMEOUT; work dir $WORKDIR"
 
 SANDBOX="$WORKDIR/plugins"
@@ -398,12 +409,17 @@ for hop in $(seq 1 "$HOPS"); do
 	grep -qaE 'vfmig SAVE: claimed_vfs=1 records_written=1 failed=0' "$IMG/dump.log" \
 		|| { grep -aE 'vfmig SAVE|vfmig: captured' "$IMG/dump.log" >&2; die "hop $hop: SAVE did not write the record"; }
 	n="$(grep -acE 'vfmig: dump-srq: ibdev=[^ ]+ handle=[0-9]+ srqn=[0-9]+ ' "$IMG/dump.log")"
-	[[ "$n" == 1 ]] || { grep -a 'dump-srq' "$IMG/dump.log" >&2; die "hop $hop: plugin dumped $n SRQs, want 1"; }
-	grep -qaE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_queued=1 comp_queued=0$' "$IMG/dump.log" \
-		|| { grep -a 'SRQ handle=.* events' "$IMG/dump.log" >&2; die "hop $hop: the SRQ's limit event was not queued at the dump"; }
-	grep -qaE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+: type 15 element 0x[0-9a-f]+ object type [1-9][0-9]* handle' \
-		"$IMG/dump.log" || { grep -a 'infinibandevent' "$IMG/dump.log" >&2; die "hop $hop: dump did not peek the queued SRQ_LIMIT_REACHED"; }
-	note "dump: sender at $AT_DUMP sends when it started, $AFTER_DUMP when it finished; $(grep -aoE 'dump-srq: .*' "$IMG/dump.log" | sed 's/ibdev=[^ ]* //')"
+	if [[ "$OP" == write ]]; then
+		[[ "$n" == 0 ]] || { grep -a 'dump-srq' "$IMG/dump.log" >&2; die "hop $hop: plugin dumped $n SRQs, want none"; }
+		note "dump: sender at $AT_DUMP writes when it started, $AFTER_DUMP when it finished"
+	else
+		[[ "$n" == 1 ]] || { grep -a 'dump-srq' "$IMG/dump.log" >&2; die "hop $hop: plugin dumped $n SRQs, want 1"; }
+		grep -qaE 'uobj DAG: SRQ handle=[0-9]+ .* events: .* async_queued=1 comp_queued=0$' "$IMG/dump.log" \
+			|| { grep -a 'SRQ handle=.* events' "$IMG/dump.log" >&2; die "hop $hop: the SRQ's limit event was not queued at the dump"; }
+		grep -qaE 'infinibandevent id 0x[0-9a-f]+: queued event [0-9]+: type 15 element 0x[0-9a-f]+ object type [1-9][0-9]* handle' \
+			"$IMG/dump.log" || { grep -a 'infinibandevent' "$IMG/dump.log" >&2; die "hop $hop: dump did not peek the queued SRQ_LIMIT_REACHED"; }
+		note "dump: sender at $AT_DUMP sends when it started, $AFTER_DUMP when it finished; $(grep -aoE 'dump-srq: .*' "$IMG/dump.log" | sed 's/ibdev=[^ ]* //')"
+	fi
 
 	recycle_slot "$CUR_VF" || die "hop $hop: recycle vf $CUR_VF after the dump"
 	clear_mac "$CUR_VF"
@@ -422,20 +438,28 @@ for hop in $(seq 1 "$HOPS"); do
 	"$CRIU" restore -D "$IMG" -v4 -o restore.log -d --pidfile "$IMG/restored.pid" --shell-job -L "$SANDBOX" \
 		>/dev/null 2>&1 || { tail -60 "$IMG/restore.log" >&2; die "hop $hop: criu restore onto vf $NEXT_VF failed"; }
 	HOLDER_PID="$(cat "$IMG/restored.pid")"
-	grep -qaE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_SRQ\(target_handle=[0-9]+, driver_id=[0-9]+\) ok' "$IMG/restore.log" \
-		|| { grep -a 'RESTORE_SRQ' "$IMG/restore.log" >&2; die "hop $hop: pie did not restore the SRQ"; }
-	grep -qaE 'uobj DAG: SRQ handle=[0-9]+ queued for pie: .* limit=0 ' "$IMG/restore.log" \
-		|| { grep -a 'SRQ handle=.* queued for pie' "$IMG/restore.log" >&2; die "hop $hop: SRQ not restored disarmed"; }
-	n="$(grep -acE 'uobj DAG: QP handle=[0-9]+ queued for pie: .* on an SRQ ' "$IMG/restore.log")"
-	[[ "$n" == "$QPS" ]] \
-		|| { grep -a 'QP handle=.* queued for pie' "$IMG/restore.log" >&2; die "hop $hop: $n QPs restored on the SRQ, want $QPS"; }
+	if [[ "$OP" == write ]]; then
+		n="$(grep -acE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_MR\(target_handle=[0-9]+, lkey=(0x)?[0-9a-f]+, rkey=(0x)?[0-9a-f]+, driver_id=[0-9]+\) ok' "$IMG/restore.log")"
+		[[ "$n" == 1 ]] || { grep -a 'RESTORE_MR' "$IMG/restore.log" >&2; die "hop $hop: pie restored $n MRs, want 1"; }
+		n="$(grep -acE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_QP\(target_handle=[0-9]+, qpn=(0x)?[0-9a-f]+, driver_id=[0-9]+\) ok' "$IMG/restore.log")"
+		[[ "$n" == "$QPS" ]] || { grep -a 'RESTORE_QP' "$IMG/restore.log" >&2; die "hop $hop: pie restored $n QPs, want $QPS"; }
+	else
+		grep -qaE 'RDMA: ufile_id=(0x)?[0-9a-f]+ RESTORE_SRQ\(target_handle=[0-9]+, driver_id=[0-9]+\) ok' "$IMG/restore.log" \
+			|| { grep -a 'RESTORE_SRQ' "$IMG/restore.log" >&2; die "hop $hop: pie did not restore the SRQ"; }
+		grep -qaE 'uobj DAG: SRQ handle=[0-9]+ queued for pie: .* limit=0 ' "$IMG/restore.log" \
+			|| { grep -a 'SRQ handle=.* queued for pie' "$IMG/restore.log" >&2; die "hop $hop: SRQ not restored disarmed"; }
+		n="$(grep -acE 'uobj DAG: QP handle=[0-9]+ queued for pie: .* on an SRQ ' "$IMG/restore.log")"
+		[[ "$n" == "$QPS" ]] \
+			|| { grep -a 'QP handle=.* queued for pie' "$IMG/restore.log" >&2; die "hop $hop: $n QPs restored on the SRQ, want $QPS"; }
+	fi
 
 	wait_sent $((AFTER_DUMP + 1)) 120
 	note "restored receiver pid=$HOLDER_PID on vf $NEXT_VF ($UP_IB); sender past the dump at $SENT sends"
 	out="$(holder_ask USR1)"
 	note "receiver drain: $out"
 	[[ "$out" =~ ^OK\ received=([0-9]+)\ limit_events=([0-9]+)\ per_qp= ]] || die "hop $hop: receiver: $out"
-	[[ "${BASH_REMATCH[2]}" == "$hop" ]] || die "hop $hop: receiver read ${BASH_REMATCH[2]} limit events, want $hop"
+	[[ "$OP" == write ]] && want=0 || want="$hop"
+	[[ "${BASH_REMATCH[2]}" == "$want" ]] || die "hop $hop: receiver read ${BASH_REMATCH[2]} limit events, want $want"
 	[[ "${BASH_REMATCH[1]}" -gt "$AFTER_DUMP" ]] \
 		|| die "hop $hop: receiver drained ${BASH_REMATCH[1]} receives, the sender had $AFTER_DUMP acked by the dump's end"
 	BASE="${BASH_REMATCH[1]}"
@@ -459,7 +483,8 @@ SENT_PER_QP="$(sed -n 's/^DONE [0-9]* //p' "$PSTATUS")"
 sleep 1
 out="$(holder_ask USR1)"
 note "sender sent $SENT, $SENT_PER_QP; receiver: $out"
-want="OK received=$SENT limit_events=$((HOPS + 1)) $SENT_PER_QP"
+[[ "$OP" == write ]] && n=0 || n=$((HOPS + 1))
+want="OK received=$SENT limit_events=$n $SENT_PER_QP"
 [[ "$out" == "$want" ]] || die "receiver: $out, want $want"
 out="$(holder_ask TERM)"
 [[ "$out" == EXITED ]] || die "restored receiver on SIGTERM: $out"
